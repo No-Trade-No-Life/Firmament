@@ -144,37 +144,57 @@ struct Me {
     setup_required: bool,
 }
 
+async fn run_blocking<T, F>(work: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, ApiError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| ApiError::internal(format!("blocking task failed: {error}")))?
+}
+
 async fn me(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<Me>, ApiError> {
-    let root_user_id = state.database.root_user_id()?;
-    Ok(Json(Me {
-        user_id: principal.subject.clone(),
-        is_root: root_user_id.as_deref() == Some(&principal.subject),
-        setup_required: root_user_id.is_none(),
-    }))
+    let database = state.database;
+    let view = run_blocking(move || {
+        let root_user_id = database.root_user_id()?;
+        Ok(Me {
+            user_id: principal.subject.clone(),
+            is_root: root_user_id.as_deref() == Some(&principal.subject),
+            setup_required: root_user_id.is_none(),
+        })
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 async fn setup_root(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<Me>, ApiError> {
-    let root_user_id = state.database.root_user_id()?;
-    if let Some(root_user_id) = root_user_id {
-        if root_user_id != principal.subject {
-            return Err(ApiError::forbidden(
-                "root user has already been initialized",
-            ));
+    let database = state.database;
+    let view = run_blocking(move || {
+        let root_user_id = database.root_user_id()?;
+        if let Some(root_user_id) = root_user_id {
+            if root_user_id != principal.subject {
+                return Err(ApiError::forbidden(
+                    "root user has already been initialized",
+                ));
+            }
+        } else {
+            database.initialize_root_user(&principal.subject)?;
         }
-    } else {
-        state.database.initialize_root_user(&principal.subject)?;
-    }
-    Ok(Json(Me {
-        user_id: principal.subject,
-        is_root: true,
-        setup_required: false,
-    }))
+        Ok(Me {
+            user_id: principal.subject,
+            is_root: true,
+            setup_required: false,
+        })
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 struct Actor {
@@ -268,10 +288,15 @@ fn dataset_view(database: &Database, id: &str) -> Result<DatasetView, ApiError> 
 }
 
 async fn list_datasets(State(state): State<AppState>) -> Result<Json<Vec<DatasetView>>, ApiError> {
-    let mut views = Vec::new();
-    for dataset in state.database.list_datasets()? {
-        views.push(dataset_view(&state.database, &dataset.id)?);
-    }
+    let database = state.database;
+    let views = run_blocking(move || {
+        let mut views = Vec::new();
+        for dataset in database.list_datasets()? {
+            views.push(dataset_view(&database, &dataset.id)?);
+        }
+        Ok(views)
+    })
+    .await?;
     Ok(Json(views))
 }
 
@@ -300,31 +325,33 @@ async fn create_dataset(
     Extension(principal): Extension<AuthMiniPrincipal>,
     ApiJson(input): ApiJson<DatasetInput>,
 ) -> Result<(StatusCode, Json<DatasetView>), ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    let id = input.id.trim().to_ascii_lowercase();
-    let name = input.name.trim();
-    let description = input.description.unwrap_or_default().trim().to_owned();
-    if !valid_dataset_id(&id) {
-        return Err(ApiError::bad_request("invalid dataset id"));
-    }
-    if name.is_empty() {
-        return Err(ApiError::bad_request("dataset name is required"));
-    }
-    schema::validate(&input.table).map_err(ApiError::bad_request)?;
-    state
-        .database
-        .create_dataset(&id, name, &description, input.cadence, &input.table)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(dataset_view(&state.database, &id)?),
-    ))
+    let database = state.database;
+    let view = run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        let id = input.id.trim().to_ascii_lowercase();
+        let name = input.name.trim();
+        let description = input.description.unwrap_or_default().trim().to_owned();
+        if !valid_dataset_id(&id) {
+            return Err(ApiError::bad_request("invalid dataset id"));
+        }
+        if name.is_empty() {
+            return Err(ApiError::bad_request("dataset name is required"));
+        }
+        schema::validate(&input.table).map_err(ApiError::bad_request)?;
+        database.create_dataset(&id, name, &description, input.cadence, &input.table)?;
+        dataset_view(&database, &id)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(view)))
 }
 
 async fn dataset_detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<DatasetView>, ApiError> {
-    Ok(Json(dataset_view(&state.database, &id)?))
+    let database = state.database;
+    let view = run_blocking(move || dataset_view(&database, &id)).await?;
+    Ok(Json(view))
 }
 
 #[derive(Debug, Serialize)]
@@ -345,16 +372,18 @@ async fn dataset_manifest(
     Path(id): Path<String>,
     Query(query): Query<ManifestQuery>,
 ) -> Result<Json<ManifestView>, ApiError> {
-    let dataset = state
-        .database
-        .dataset(&id)?
-        .ok_or_else(ApiError::not_found)?;
-    let files = state.database.cold_files(&dataset.id, query.since.max(0))?;
-    Ok(Json(ManifestView {
-        dataset_id: dataset.id,
-        latest_revision: dataset.last_revision,
-        files,
-    }))
+    let database = state.database;
+    let view = run_blocking(move || {
+        let dataset = database.dataset(&id)?.ok_or_else(ApiError::not_found)?;
+        let files = database.cold_files(&dataset.id, query.since.max(0))?;
+        Ok(ManifestView {
+            dataset_id: dataset.id,
+            latest_revision: dataset.last_revision,
+            files,
+        })
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 #[derive(Debug, Deserialize)]
@@ -375,24 +404,25 @@ async fn dataset_rows(
     Path(id): Path<String>,
     Query(query): Query<RowsQuery>,
 ) -> Result<Json<RowsView>, ApiError> {
-    let dataset = state
-        .database
-        .dataset(&id)?
-        .ok_or_else(ApiError::not_found)?;
-    let limit = query.limit.unwrap_or(1_000).clamp(1, 10_000);
-    let rows =
-        state
-            .database
-            .hot()
-            .rows(&dataset.id, &dataset.table, query.since.as_deref(), limit)?;
-    Ok(Json(RowsView {
-        dataset_id: dataset.id,
-        cadence: dataset.cadence,
-        rows: rows
-            .iter()
-            .map(|values| row_json(&dataset.table, values))
-            .collect(),
-    }))
+    let database = state.database;
+    let view = run_blocking(move || {
+        let dataset = database.dataset(&id)?.ok_or_else(ApiError::not_found)?;
+        let limit = query.limit.unwrap_or(1_000).clamp(1, 10_000);
+        let rows =
+            database
+                .hot()
+                .rows(&dataset.id, &dataset.table, query.since.as_deref(), limit)?;
+        Ok(RowsView {
+            dataset_id: dataset.id,
+            cadence: dataset.cadence,
+            rows: rows
+                .iter()
+                .map(|values| row_json(&dataset.table, values))
+                .collect(),
+        })
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 // Only catalogued objects are served: the path is a lookup key, never a free
@@ -401,10 +431,14 @@ async fn dataset_file(
     State(state): State<AppState>,
     Path((dataset_id, path)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let file = state
-        .database
-        .cold_file(&dataset_id, &path)?
-        .ok_or_else(ApiError::not_found)?;
+    let database = state.database.clone();
+    let lookup_dataset_id = dataset_id.clone();
+    let file = run_blocking(move || {
+        database
+            .cold_file(&lookup_dataset_id, &path)?
+            .ok_or_else(ApiError::not_found)
+    })
+    .await?;
     let object = state
         .cold
         .get_object(&object_key(&dataset_id, &file.path))
@@ -433,10 +467,15 @@ async fn list_flushes(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<Flush>>, ApiError> {
-    if state.database.dataset(&id)?.is_none() {
-        return Err(ApiError::not_found());
-    }
-    Ok(Json(state.database.list_flushes(&id, 20)?))
+    let database = state.database;
+    let flushes = run_blocking(move || {
+        if database.dataset(&id)?.is_none() {
+            return Err(ApiError::not_found());
+        }
+        Ok(database.list_flushes(&id, 20)?)
+    })
+    .await?;
+    Ok(Json(flushes))
 }
 
 // Cooling never runs inside a write or a read: this only wakes the cooling
@@ -446,17 +485,17 @@ async fn start_flush(
     Extension(principal): Extension<AuthMiniPrincipal>,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<CoolingRequest>), ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    let dataset = state
-        .database
-        .dataset(&id)?
-        .ok_or_else(ApiError::not_found)?;
-    let boundary = cooling_boundary(Utc::now(), dataset.cadence);
-    let coolable_rows = state
-        .database
-        .hot()
-        .stats(&dataset.id, &dataset.table, &boundary)?
-        .coolable_rows;
+    let database = state.database.clone();
+    let coolable_rows = run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        let dataset = database.dataset(&id)?.ok_or_else(ApiError::not_found)?;
+        let boundary = cooling_boundary(Utc::now(), dataset.cadence);
+        Ok(database
+            .hot()
+            .stats(&dataset.id, &dataset.table, &boundary)?
+            .coolable_rows)
+    })
+    .await?;
     state.wake.notify_one();
     Ok((
         StatusCode::ACCEPTED,
@@ -488,42 +527,44 @@ async fn ingest_rows(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<IngestResponse>, ApiError> {
-    let secret =
-        bearer_token(&headers).ok_or_else(|| ApiError::unauthorized("write token is required"))?;
-    let token = state
-        .database
-        .write_token_by_secret_hash(&sha256_hex(secret.as_bytes()))?
-        .ok_or_else(|| ApiError::unauthorized("unknown write token"))?;
-    let dataset = state
-        .database
-        .dataset(&dataset_id)?
-        .ok_or_else(ApiError::not_found)?;
-    let request: IngestRequest = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::bad_request(format!("invalid ingest body: {error}")))?;
-    if request.upsert.is_empty() && request.delete.is_empty() {
-        return Err(ApiError::bad_request("ingest carries no rows"));
-    }
-    let counts = state.database.hot().ingest(
-        &dataset.id,
-        &dataset.table,
-        &request.upsert,
-        &request.delete,
-    )?;
-    state.database.record_ingest_event(
-        &dataset.id,
-        counts.upserted,
-        counts.deleted,
-        &token.id,
-        &token.name,
-    )?;
-    state
-        .database
-        .touch_write_token(&token.id, Utc::now().timestamp())?;
-    Ok(Json(IngestResponse {
-        dataset_id: dataset.id,
-        upserted: counts.upserted,
-        deleted: counts.deleted,
-    }))
+    let secret = bearer_token(&headers)
+        .ok_or_else(|| ApiError::unauthorized("write token is required"))?
+        .to_owned();
+    let database = state.database;
+    let response = run_blocking(move || {
+        let token = database
+            .write_token_by_secret_hash(&sha256_hex(secret.as_bytes()))?
+            .ok_or_else(|| ApiError::unauthorized("unknown write token"))?;
+        let dataset = database
+            .dataset(&dataset_id)?
+            .ok_or_else(ApiError::not_found)?;
+        let request: IngestRequest = serde_json::from_slice(&body)
+            .map_err(|error| ApiError::bad_request(format!("invalid ingest body: {error}")))?;
+        if request.upsert.is_empty() && request.delete.is_empty() {
+            return Err(ApiError::bad_request("ingest carries no rows"));
+        }
+        let counts = database.hot().ingest(
+            &dataset.id,
+            &dataset.table,
+            &request.upsert,
+            &request.delete,
+        )?;
+        database.record_ingest_event(
+            &dataset.id,
+            counts.upserted,
+            counts.deleted,
+            &token.id,
+            &token.name,
+        )?;
+        database.touch_write_token(&token.id, Utc::now().timestamp())?;
+        Ok(IngestResponse {
+            dataset_id: dataset.id,
+            upserted: counts.upserted,
+            deleted: counts.deleted,
+        })
+    })
+    .await?;
+    Ok(Json(response))
 }
 
 #[derive(Debug, Serialize)]
@@ -547,50 +588,49 @@ async fn import_parquet(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<ImportResponse>, ApiError> {
-    let secret =
-        bearer_token(&headers).ok_or_else(|| ApiError::unauthorized("write token is required"))?;
-    let token = state
-        .database
-        .write_token_by_secret_hash(&sha256_hex(secret.as_bytes()))?
-        .ok_or_else(|| ApiError::unauthorized("unknown write token"))?;
-    let dataset = state
-        .database
-        .dataset(&dataset_id)?
-        .ok_or_else(ApiError::not_found)?;
-    if body.is_empty() {
-        return Err(ApiError::bad_request("import carries no Parquet object"));
-    }
-    let digest = sha256_hex(&body);
-    if let Some(rows) = state.database.imported_rows(&dataset.id, &digest)? {
-        return Ok(Json(ImportResponse {
+    let secret = bearer_token(&headers)
+        .ok_or_else(|| ApiError::unauthorized("write token is required"))?
+        .to_owned();
+    let database = state.database.clone();
+    let response = run_blocking(move || {
+        let token = database
+            .write_token_by_secret_hash(&sha256_hex(secret.as_bytes()))?
+            .ok_or_else(|| ApiError::unauthorized("unknown write token"))?;
+        let dataset = database
+            .dataset(&dataset_id)?
+            .ok_or_else(ApiError::not_found)?;
+        if body.is_empty() {
+            return Err(ApiError::bad_request("import carries no Parquet object"));
+        }
+        let digest = sha256_hex(&body);
+        if let Some(rows) = database.imported_rows(&dataset.id, &digest)? {
+            return Ok(ImportResponse {
+                dataset_id: dataset.id,
+                rows,
+                upserted: 0,
+                skipped: true,
+            });
+        }
+        let rows = cold::parquet_to_rows(&dataset.table, &body)
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+        let counts = database
+            .hot()
+            .insert_typed(&dataset.id, &dataset.table, rows.clone())?;
+        database.record_import(&dataset.id, &digest, rows.len() as i64)?;
+        database.record_ingest_event(&dataset.id, counts.upserted, 0, &token.id, &token.name)?;
+        database.touch_write_token(&token.id, Utc::now().timestamp())?;
+        Ok(ImportResponse {
             dataset_id: dataset.id,
-            rows,
-            upserted: 0,
-            skipped: true,
-        }));
+            rows: rows.len() as i64,
+            upserted: counts.upserted,
+            skipped: false,
+        })
+    })
+    .await?;
+    if !response.skipped {
+        state.wake.notify_one();
     }
-    let rows = cold::parquet_to_rows(&dataset.table, &body)
-        .map_err(|error| ApiError::bad_request(error.to_string()))?;
-    let counts = state
-        .database
-        .hot()
-        .insert_typed(&dataset.id, &dataset.table, rows.clone())?;
-    state
-        .database
-        .record_import(&dataset.id, &digest, rows.len() as i64)?;
-    state
-        .database
-        .record_ingest_event(&dataset.id, counts.upserted, 0, &token.id, &token.name)?;
-    state
-        .database
-        .touch_write_token(&token.id, Utc::now().timestamp())?;
-    state.wake.notify_one();
-    Ok(Json(ImportResponse {
-        dataset_id: dataset.id,
-        rows: rows.len() as i64,
-        upserted: counts.upserted,
-        skipped: false,
-    }))
+    Ok(Json(response))
 }
 
 #[derive(Debug, Deserialize)]
@@ -603,13 +643,18 @@ async fn list_syncers(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<Vec<Syncer>>, ApiError> {
-    let actor = Actor::from_principal(&state.database, &principal)?;
-    let owner_filter = if actor.is_root {
-        None
-    } else {
-        Some(actor.user_id.as_str())
-    };
-    Ok(Json(state.database.list_syncers(owner_filter)?))
+    let database = state.database;
+    let syncers = run_blocking(move || {
+        let actor = Actor::from_principal(&database, &principal)?;
+        let owner_filter = if actor.is_root {
+            None
+        } else {
+            Some(actor.user_id.as_str())
+        };
+        Ok(database.list_syncers(owner_filter)?)
+    })
+    .await?;
+    Ok(Json(syncers))
 }
 
 async fn create_syncer(
@@ -617,17 +662,18 @@ async fn create_syncer(
     Extension(principal): Extension<AuthMiniPrincipal>,
     ApiJson(input): ApiJson<SyncerInput>,
 ) -> Result<(StatusCode, Json<Syncer>), ApiError> {
-    let name = input.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("syncer name is required"));
-    }
-    let dataset = state
-        .database
-        .dataset(&input.dataset_id)?
-        .ok_or_else(ApiError::not_found)?;
-    let syncer = state
-        .database
-        .create_syncer(&principal.subject, name, &dataset.id)?;
+    let database = state.database;
+    let syncer = run_blocking(move || {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(ApiError::bad_request("syncer name is required"));
+        }
+        let dataset = database
+            .dataset(&input.dataset_id)?
+            .ok_or_else(ApiError::not_found)?;
+        Ok(database.create_syncer(&principal.subject, name, &dataset.id)?)
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(syncer)))
 }
 
@@ -636,13 +682,15 @@ async fn remove_syncer(
     Extension(principal): Extension<AuthMiniPrincipal>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let actor = Actor::from_principal(&state.database, &principal)?;
-    let syncer = state
-        .database
-        .get_syncer(&id)?
-        .ok_or_else(ApiError::not_found)?;
-    actor.assert_owner(&syncer.owner_id)?;
-    state.database.delete_syncer(&id)?;
+    let database = state.database;
+    run_blocking(move || {
+        let actor = Actor::from_principal(&database, &principal)?;
+        let syncer = database.get_syncer(&id)?.ok_or_else(ApiError::not_found)?;
+        actor.assert_owner(&syncer.owner_id)?;
+        database.delete_syncer(&id)?;
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -661,16 +709,16 @@ async fn mark_syncer_completed(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<SyncerCompleted>,
 ) -> Result<Json<Syncer>, ApiError> {
-    let actor = Actor::from_principal(&state.database, &principal)?;
-    let syncer = state
-        .database
-        .get_syncer(&id)?
-        .ok_or_else(ApiError::not_found)?;
-    actor.assert_owner(&syncer.owner_id)?;
-    let updated = state
-        .database
-        .mark_syncer_synced(&id, Utc::now().timestamp(), input.revision.max(0))?
-        .ok_or_else(ApiError::not_found)?;
+    let database = state.database;
+    let updated = run_blocking(move || {
+        let actor = Actor::from_principal(&database, &principal)?;
+        let syncer = database.get_syncer(&id)?.ok_or_else(ApiError::not_found)?;
+        actor.assert_owner(&syncer.owner_id)?;
+        database
+            .mark_syncer_synced(&id, Utc::now().timestamp(), input.revision.max(0))?
+            .ok_or_else(ApiError::not_found)
+    })
+    .await?;
     Ok(Json(updated))
 }
 
@@ -683,8 +731,13 @@ async fn list_write_tokens(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<Vec<WriteToken>>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    Ok(Json(state.database.list_write_tokens()?))
+    let database = state.database;
+    let tokens = run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        Ok(database.list_write_tokens()?)
+    })
+    .await?;
+    Ok(Json(tokens))
 }
 
 async fn create_write_token(
@@ -692,24 +745,24 @@ async fn create_write_token(
     Extension(principal): Extension<AuthMiniPrincipal>,
     ApiJson(input): ApiJson<WriteTokenInput>,
 ) -> Result<(StatusCode, Json<WriteTokenCreated>), ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    let name = input.name.trim();
-    if name.is_empty() {
-        return Err(ApiError::bad_request("write token name is required"));
-    }
-    let secret = write_token_secret();
-    let token = state
-        .database
-        .create_write_token(name, &sha256_hex(secret.as_bytes()))?;
-    Ok((
-        StatusCode::CREATED,
-        Json(WriteTokenCreated {
+    let database = state.database;
+    let created = run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(ApiError::bad_request("write token name is required"));
+        }
+        let secret = write_token_secret();
+        let token = database.create_write_token(name, &sha256_hex(secret.as_bytes()))?;
+        Ok(WriteTokenCreated {
             id: token.id,
             name: token.name,
             secret,
             created_at: token.created_at,
-        }),
-    ))
+        })
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn remove_write_token(
@@ -717,10 +770,15 @@ async fn remove_write_token(
     Extension(principal): Extension<AuthMiniPrincipal>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    if !state.database.delete_write_token(&id)? {
-        return Err(ApiError::not_found());
-    }
+    let database = state.database;
+    run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        if !database.delete_write_token(&id)? {
+            return Err(ApiError::not_found());
+        }
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -732,10 +790,13 @@ async fn list_ingest_events(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<Vec<IngestEvent>>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    Ok(Json(
-        state.database.list_ingest_events(INGEST_EVENTS_LIMIT)?,
-    ))
+    let database = state.database;
+    let events = run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        Ok(database.list_ingest_events(INGEST_EVENTS_LIMIT)?)
+    })
+    .await?;
+    Ok(Json(events))
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -750,7 +811,9 @@ async fn get_linkit(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<LinkitStatus>, ApiError> {
-    Ok(Json(linkit::status(&state.database, &principal.subject)?))
+    let database = state.database;
+    let status = run_blocking(move || Ok(linkit::status(&database, &principal.subject)?)).await?;
+    Ok(Json(status))
 }
 
 // INVARIANT: the auth middleware verified this same `Authorization` header, so
@@ -801,8 +864,13 @@ async fn get_cold_settings(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<ColdSettingsView>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    Ok(Json(state.database.cold_settings()?.into()))
+    let database = state.database;
+    let view = run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        Ok(database.cold_settings()?.into())
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 #[derive(Debug, Deserialize)]
@@ -822,76 +890,87 @@ async fn put_cold_settings(
     Extension(principal): Extension<AuthMiniPrincipal>,
     ApiJson(input): ApiJson<ColdSettingsInput>,
 ) -> Result<Json<ColdSettingsView>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    let bucket = input.bucket.trim().to_ascii_lowercase();
-    let region = input.region.trim().to_ascii_lowercase();
-    let bucket_ok = !bucket.is_empty()
-        && bucket.chars().all(|character| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || character == '-'
-                || character == '.'
-        });
-    let region_ok = !region.is_empty()
-        && region.chars().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
-        });
-    if !bucket_ok || !region_ok {
-        return Err(ApiError::bad_request("invalid cold storage settings"));
-    }
-    let endpoint = input.endpoint.trim().trim_end_matches('/').to_owned();
-    let endpoint_ok =
-        endpoint.is_empty() || endpoint.starts_with("https://") || endpoint.starts_with("http://");
-    if !endpoint_ok {
-        return Err(ApiError::bad_request(
-            "the cold endpoint must be an http(s) URL",
-        ));
-    }
-    let access_key_id = input.access_key_id.trim().to_owned();
-    let secret_access_key = input.secret_access_key.trim().to_owned();
-    let existing = state.database.cold_settings()?;
-    let mut settings = ColdSettings {
-        bucket,
-        region,
-        endpoint: (!endpoint.is_empty()).then_some(endpoint),
-        access_key_id: None,
-        secret_access_key: None,
-    };
-    if !access_key_id.is_empty() {
-        let rotated = existing.access_key_id.as_deref() != Some(access_key_id.as_str());
-        let secret = match (secret_access_key.is_empty(), rotated) {
-            (false, _) => secret_access_key,
-            // Keeping the stored secret is only meaningful for the same key.
-            (true, false) => existing
-                .secret_access_key
-                .ok_or_else(|| ApiError::bad_request("the secret key is required"))?,
-            (true, true) => {
-                return Err(ApiError::bad_request(
-                    "a secret key is required with a new access key id",
-                ));
-            }
+    let database = state.database;
+    let view = run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        let bucket = input.bucket.trim().to_ascii_lowercase();
+        let region = input.region.trim().to_ascii_lowercase();
+        let bucket_ok = !bucket.is_empty()
+            && bucket.chars().all(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || character == '-'
+                    || character == '.'
+            });
+        let region_ok = !region.is_empty()
+            && region.chars().all(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+            });
+        if !bucket_ok || !region_ok {
+            return Err(ApiError::bad_request("invalid cold storage settings"));
+        }
+        let endpoint = input.endpoint.trim().trim_end_matches('/').to_owned();
+        let endpoint_ok = endpoint.is_empty()
+            || endpoint.starts_with("https://")
+            || endpoint.starts_with("http://");
+        if !endpoint_ok {
+            return Err(ApiError::bad_request(
+                "the cold endpoint must be an http(s) URL",
+            ));
+        }
+        let access_key_id = input.access_key_id.trim().to_owned();
+        let secret_access_key = input.secret_access_key.trim().to_owned();
+        let existing = database.cold_settings()?;
+        let mut settings = ColdSettings {
+            bucket,
+            region,
+            endpoint: (!endpoint.is_empty()).then_some(endpoint),
+            access_key_id: None,
+            secret_access_key: None,
         };
-        settings.access_key_id = Some(access_key_id);
-        settings.secret_access_key = Some(secret);
-    }
-    state.database.save_cold_settings(&settings)?;
-    Ok(Json(state.database.cold_settings()?.into()))
+        if !access_key_id.is_empty() {
+            let rotated = existing.access_key_id.as_deref() != Some(access_key_id.as_str());
+            let secret = match (secret_access_key.is_empty(), rotated) {
+                (false, _) => secret_access_key,
+                // Keeping the stored secret is only meaningful for the same key.
+                (true, false) => existing
+                    .secret_access_key
+                    .ok_or_else(|| ApiError::bad_request("the secret key is required"))?,
+                (true, true) => {
+                    return Err(ApiError::bad_request(
+                        "a secret key is required with a new access key id",
+                    ));
+                }
+            };
+            settings.access_key_id = Some(access_key_id);
+            settings.secret_access_key = Some(secret);
+        }
+        database.save_cold_settings(&settings)?;
+        Ok(database.cold_settings()?.into())
+    })
+    .await?;
+    Ok(Json(view))
 }
 
 async fn system_resources(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthMiniPrincipal>,
 ) -> Result<Json<SystemResourcesSnapshot>, ApiError> {
-    Actor::from_principal(&state.database, &principal)?.assert_root()?;
-    let snapshot = state
-        .resources
-        .lock()
-        .await
-        .sample()
-        .map_err(|error| ApiError::internal(format!("resource sampling failed: {error}")))?;
+    let database = state.database;
+    run_blocking(move || {
+        Actor::from_principal(&database, &principal)?.assert_root()?;
+        Ok(())
+    })
+    .await?;
+    let mut resources = state.resources.lock_owned().await;
+    let snapshot = run_blocking(move || {
+        resources
+            .sample()
+            .map_err(|error| ApiError::internal(format!("resource sampling failed: {error}")))
+    })
+    .await?;
     Ok(Json(snapshot))
 }
-
 async fn static_asset(uri: axum::extract::OriginalUri) -> Response {
     let path = uri.0.path().trim_start_matches('/');
     if path.starts_with("api/") {
@@ -1190,5 +1269,159 @@ mod tests {
             Some("2999-01-01T00:00:00.000000Z")
         );
         assert!(view.table.cold_from.is_none());
+    }
+
+    struct NullColdStore;
+
+    #[async_trait::async_trait]
+    impl crate::cold::ColdStore for NullColdStore {
+        async fn put_object(
+            &self,
+            _key: &str,
+            _bytes: Vec<u8>,
+            _metadata: &crate::cold::ColdObjectMetadata,
+        ) -> Result<(), crate::cold::ColdError> {
+            Ok(())
+        }
+
+        async fn head_object(
+            &self,
+            _key: &str,
+        ) -> Result<Option<crate::cold::ColdObjectHead>, crate::cold::ColdError> {
+            Ok(None)
+        }
+
+        async fn get_object(
+            &self,
+            _key: &str,
+        ) -> Result<Option<crate::cold::ColdObjectBody>, crate::cold::ColdError> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_ingest_read_and_health_succeed_through_spawn_blocking() {
+        use axum::routing::get;
+        use std::sync::Arc;
+        use tokio::sync::{Mutex, Notify};
+
+        use super::{AppState, dataset_detail, dataset_rows, health, ingest_rows, list_datasets};
+        use crate::files::sha256_hex;
+        use crate::resources::ResourceMonitor;
+
+        let dir = TempDir::new().expect("state directory");
+        let database = Database::open(dir.path()).expect("database opens");
+        database
+            .create_dataset("bars", "Bars", "", Cadence::Daily, &klines())
+            .expect("dataset creates");
+        let secret = "test-write-secret";
+        database
+            .create_write_token("publisher", &sha256_hex(secret.as_bytes()))
+            .expect("write token creates");
+
+        let state = AppState {
+            database,
+            resources: Arc::new(Mutex::new(ResourceMonitor::new(
+                dir.path().join("firmament.sqlite3"),
+            ))),
+            cold: Arc::new(NullColdStore),
+            wake: Arc::new(Notify::new()),
+        };
+
+        let app = Router::new()
+            .route("/api/health", get(health))
+            .route("/api/v1/ingest/{dataset_id}", post(ingest_rows))
+            .route("/api/v1/datasets", get(list_datasets))
+            .route("/api/v1/datasets/{id}", get(dataset_detail))
+            .route("/api/v1/datasets/{id}/rows", get(dataset_rows))
+            .with_state(state);
+
+        let mut tasks = Vec::new();
+        for idx in 0..8 {
+            let app = app.clone();
+            tasks.push(tokio::spawn(async move {
+                let body = serde_json::json!({
+                    "upsert": [{
+                        "symbol": format!("SYM{idx}"),
+                        "updated_at": "2026-09-01T00:00:00Z",
+                        "close": f64::from(idx) + 1.0,
+                    }]
+                })
+                .to_string();
+                let response = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1/ingest/bars")
+                            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .expect("ingest request"),
+                    )
+                    .await
+                    .expect("ingest response");
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), BODY_LIMIT)
+                    .await
+                    .expect("ingest body");
+                let json: Value = serde_json::from_slice(&bytes).expect("ingest json");
+                assert_eq!(json["dataset_id"], "bars");
+                assert_eq!(json["upserted"], 1);
+            }));
+        }
+        for _ in 0..4 {
+            let app = app.clone();
+            tasks.push(tokio::spawn(async move {
+                let response = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method(Method::GET)
+                            .uri("/api/health")
+                            .body(Body::empty())
+                            .expect("health request"),
+                    )
+                    .await
+                    .expect("health response");
+                assert_eq!(response.status(), StatusCode::OK);
+            }));
+        }
+        for task in tasks {
+            task.await.expect("task joins");
+        }
+
+        let rows_response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/datasets/bars/rows?limit=50")
+                    .body(Body::empty())
+                    .expect("rows request"),
+            )
+            .await
+            .expect("rows response");
+        assert_eq!(rows_response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(rows_response.into_body(), BODY_LIMIT)
+            .await
+            .expect("rows body");
+        let rows_json: Value = serde_json::from_slice(&bytes).expect("rows json");
+        assert_eq!(rows_json["rows"].as_array().expect("rows array").len(), 8);
+
+        let detail_response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/datasets/bars")
+                    .body(Body::empty())
+                    .expect("detail request"),
+            )
+            .await
+            .expect("detail response");
+        assert_eq!(detail_response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(detail_response.into_body(), BODY_LIMIT)
+            .await
+            .expect("detail body");
+        let detail_json: Value = serde_json::from_slice(&bytes).expect("detail json");
+        assert_eq!(detail_json["table"]["rows"], 8);
     }
 }
