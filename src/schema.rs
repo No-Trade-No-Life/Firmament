@@ -329,6 +329,15 @@ pub fn create_statements(table: &TableSpec) -> Vec<String> {
     ]
 }
 
+/// Partial index accelerating claim, release and purge queries without adding
+/// storage or write overhead for unclaimed rows.
+#[must_use]
+pub fn flush_index_statement() -> String {
+    format!(
+        "CREATE INDEX IF NOT EXISTS \"data_flush\" ON \"{HOT_TABLE}\" (\"_flush\") WHERE \"_flush\" IS NOT NULL"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
