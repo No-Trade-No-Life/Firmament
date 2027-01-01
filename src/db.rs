@@ -1065,6 +1065,29 @@ impl Database {
             .map_err(DatabaseError::Sqlite)
     }
 
+    pub fn cold_summaries(
+        &self,
+    ) -> Result<std::collections::HashMap<String, ColdSummary>, DatabaseError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT dataset_id, COUNT(*), COALESCE(SUM(bytes), 0), MIN(min_time), MAX(max_time) FROM cold_files GROUP BY dataset_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let dataset_id: String = row.get(0)?;
+            Ok((
+                dataset_id,
+                ColdSummary {
+                    partitions: row.get(1)?,
+                    bytes: row.get::<_, i64>(2)?.max(0) as u64,
+                    earliest_time: row.get(3)?,
+                    latest_time: row.get(4)?,
+                },
+            ))
+        })?;
+        rows.collect::<Result<std::collections::HashMap<_, _>, _>>()
+            .map_err(DatabaseError::Sqlite)
+    }
+
     // A pass only runs inside this process, so anything still marked running at
     // startup belongs to a process that died. Leaving it alone would wedge the
     // dataset: every later pass refuses to start while one is "running".

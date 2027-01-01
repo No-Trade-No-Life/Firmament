@@ -326,6 +326,13 @@ pub fn create_statements(table: &TableSpec) -> Vec<String> {
             "CREATE INDEX IF NOT EXISTS \"data_time\" ON \"{HOT_TABLE}\" (\"{}\")",
             table.time_column
         ),
+        "CREATE TABLE IF NOT EXISTS \"_meta\" (\"id\" INTEGER PRIMARY KEY CHECK (\"id\" = 1), \"row_count\" INTEGER NOT NULL)".to_owned(),
+        format!(
+            "CREATE TRIGGER IF NOT EXISTS \"data_meta_after_insert\" AFTER INSERT ON \"{HOT_TABLE}\" BEGIN UPDATE \"_meta\" SET \"row_count\" = \"row_count\" + 1 WHERE \"id\" = 1; END"
+        ),
+        format!(
+            "CREATE TRIGGER IF NOT EXISTS \"data_meta_after_delete\" AFTER DELETE ON \"{HOT_TABLE}\" BEGIN UPDATE \"_meta\" SET \"row_count\" = MAX(0, \"row_count\" - 1) WHERE \"id\" = 1; END"
+        ),
     ]
 }
 

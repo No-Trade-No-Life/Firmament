@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { request, type AuthSdk } from "../lib/api"
+import { errorMessage, request, type AuthSdk } from "../lib/api"
 import { formatBytes, showError } from "../lib/format"
 import { cadenceLabel, granularityLabel, type Copy } from "../lib/i18n"
 import { SchemaEditor } from "../components/schema-editor"
@@ -58,7 +58,14 @@ export function DatasetsPage({ auth, t, isRoot }: { auth: AuthSdk; t: Copy; isRo
       {isRoot && <Button size="sm" onClick={() => setCreating(true)}><PlusIcon data-icon="inline-start" />{t.newDataset}</Button>}
     </div>
 
-    {list.length === 0 ? <p className="text-sm text-muted-foreground">{t.noDatasets}</p> : <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+    {datasets.isPending ? (
+      <p className="text-sm text-muted-foreground">{t.loadingDatasets}</p>
+    ) : datasets.isError ? (
+      <div className="flex flex-col items-start gap-2">
+        <p className="text-sm text-destructive">{errorMessage(datasets.error, t)}</p>
+        <Button size="sm" variant="outline" onClick={() => void datasets.refetch()}>{t.retry}</Button>
+      </div>
+    ) : list.length === 0 ? <p className="text-sm text-muted-foreground">{t.noDatasets}</p> : <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
       {list.map((dataset) => <Card key={dataset.id}>
         <CardHeader>
           <div className="flex items-start justify-between gap-2">

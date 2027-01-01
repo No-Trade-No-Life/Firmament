@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query"
 import { CloudDownloadIcon, DatabaseIcon, TableIcon, ThermometerIcon } from "lucide-react"
 import { Link } from "react-router-dom"
 
+import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { request, type AuthSdk } from "../lib/api"
+import { errorMessage, request, type AuthSdk } from "../lib/api"
 import { formatBytes } from "../lib/format"
 import { cadenceLabel } from "../lib/i18n"
 import type { Copy } from "../lib/i18n"
@@ -28,16 +29,23 @@ export function OverviewPage({ auth, t }: { auth: AuthSdk; t: Copy }) {
       <p className="mt-1 max-w-3xl text-sm text-muted-foreground">{t.overviewSubtitle}</p>
     </div>
     <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-      <StatCard icon={DatabaseIcon} label={t.statDatasets} value={String(list.length)} />
-      <StatCard icon={ThermometerIcon} label={t.statHotRows} value={totals.hot.toLocaleString()} />
-      <StatCard icon={TableIcon} label={t.statColdFiles} value={totals.coldFiles.toLocaleString()} />
-      <StatCard icon={CloudDownloadIcon} label={t.statColdBytes} value={formatBytes(totals.coldBytes)} />
+      <StatCard icon={DatabaseIcon} label={t.statDatasets} value={datasets.isPending ? "…" : String(list.length)} />
+      <StatCard icon={ThermometerIcon} label={t.statHotRows} value={datasets.isPending ? "…" : totals.hot.toLocaleString()} />
+      <StatCard icon={TableIcon} label={t.statColdFiles} value={datasets.isPending ? "…" : totals.coldFiles.toLocaleString()} />
+      <StatCard icon={CloudDownloadIcon} label={t.statColdBytes} value={datasets.isPending ? "…" : formatBytes(totals.coldBytes)} />
     </div>
     <div className="grid gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader><CardTitle>{t.recentDatasets}</CardTitle></CardHeader>
         <CardContent>
-          {list.length === 0 ? <p className="text-sm text-muted-foreground">{t.noDatasets}</p> : <Table>
+          {datasets.isPending ? (
+            <p className="text-sm text-muted-foreground">{t.loadingDatasets}</p>
+          ) : datasets.isError ? (
+            <div className="flex flex-col items-start gap-2">
+              <p className="text-sm text-destructive">{errorMessage(datasets.error, t)}</p>
+              <Button size="sm" variant="outline" onClick={() => void datasets.refetch()}>{t.retry}</Button>
+            </div>
+          ) : list.length === 0 ? <p className="text-sm text-muted-foreground">{t.noDatasets}</p> : <Table>
             <TableHeader><TableRow>
               <TableHead>{t.datasets}</TableHead>
               <TableHead>{t.coolingTitle}</TableHead>
