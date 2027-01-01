@@ -19,10 +19,11 @@ use chrono::Utc;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+use crate::CoolingWake;
 use crate::cold::{self, ColdStore, object_key};
 use crate::cooling::Cadence;
 use crate::crypto::write_token_secret;
@@ -42,9 +43,9 @@ struct AppState {
     database: Database,
     resources: Arc<Mutex<ResourceMonitor>>,
     cold: Arc<dyn ColdStore>,
-    /// Wakes the cooling thread so a manual request does not wait for the next
-    /// tick.
-    wake: Arc<Notify>,
+    /// Wakes one dataset in the cooling scheduler without waiting for the next
+    /// tick or blocking on other datasets.
+    wake: CoolingWake,
 }
 
 #[derive(RustEmbed)]
@@ -65,7 +66,7 @@ pub fn router(
     resources: Arc<Mutex<ResourceMonitor>>,
     cold: Arc<dyn ColdStore>,
     auth: AuthMiniLayer,
-    wake: Arc<Notify>,
+    wake: CoolingWake,
 ) -> Router {
     let state = AppState {
         database,
@@ -486,9 +487,12 @@ async fn start_flush(
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<CoolingRequest>), ApiError> {
     let database = state.database.clone();
+    let dataset_id = id.clone();
     let coolable_rows = run_blocking(move || {
         Actor::from_principal(&database, &principal)?.assert_root()?;
-        let dataset = database.dataset(&id)?.ok_or_else(ApiError::not_found)?;
+        let dataset = database
+            .dataset(&dataset_id)?
+            .ok_or_else(ApiError::not_found)?;
         let boundary = cooling_boundary(Utc::now(), dataset.cadence);
         Ok(database
             .hot()
@@ -496,7 +500,7 @@ async fn start_flush(
             .coolable_rows)
     })
     .await?;
-    state.wake.notify_one();
+    state.wake.dataset(id, true);
     Ok((
         StatusCode::ACCEPTED,
         Json(CoolingRequest {
@@ -628,7 +632,7 @@ async fn import_parquet(
     })
     .await?;
     if !response.skipped {
-        state.wake.notify_one();
+        state.wake.dataset(response.dataset_id.clone(), false);
     }
     Ok(Json(response))
 }
@@ -1303,7 +1307,7 @@ mod tests {
     async fn concurrent_ingest_read_and_health_succeed_through_spawn_blocking() {
         use axum::routing::get;
         use std::sync::Arc;
-        use tokio::sync::{Mutex, Notify};
+        use tokio::sync::Mutex;
 
         use super::{AppState, dataset_detail, dataset_rows, health, ingest_rows, list_datasets};
         use crate::files::sha256_hex;
@@ -1325,7 +1329,7 @@ mod tests {
                 dir.path().join("firmament.sqlite3"),
             ))),
             cold: Arc::new(NullColdStore),
-            wake: Arc::new(Notify::new()),
+            wake: crate::CoolingWake::noop(),
         };
 
         let app = Router::new()

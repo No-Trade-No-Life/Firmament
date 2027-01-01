@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde_json::{Map, Value as Json};
 
@@ -89,7 +89,8 @@ impl HotStore {
     ///
     /// Returns an error when the file or its table cannot be created.
     pub fn create(&self, dataset_id: &str, table: &TableSpec) -> Result<(), HotError> {
-        self.apply_schema(dataset_id, table)
+        self.apply_schema(dataset_id, table)?;
+        self.ensure_flush_index(dataset_id)
     }
 
     /// Creates the missing hot table of a dataset, leaving existing rows alone.
@@ -102,6 +103,29 @@ impl HotStore {
         let guard = lock(&connection)?;
         for statement in schema::create_statements(table) {
             guard.execute_batch(&statement)?;
+        }
+        Ok(())
+    }
+
+    /// Ensures the partial `_flush` index exists on a dataset's hot table.
+    ///
+    /// Existing multi-gigabyte hot databases build this index lazily inside
+    /// their own cooling task rather than during startup so they cannot block
+    /// server readiness or other datasets.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the hot database cannot be queried or updated.
+    pub fn ensure_flush_index(&self, dataset_id: &str) -> Result<(), HotError> {
+        let connection = self.connection(dataset_id)?;
+        let guard = lock(&connection)?;
+        let exists: bool = guard.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'data_flush')",
+            [],
+            |row| row.get::<_, i64>(0).map(|value| value != 0),
+        )?;
+        if !exists {
+            guard.execute_batch(&schema::flush_index_statement())?;
         }
         Ok(())
     }
@@ -259,30 +283,35 @@ impl HotStore {
         })
     }
 
-    /// Lists the buckets that hold rows past the cooling boundary, oldest
-    /// first. Each entry is the bucket key used in the cold tree.
+    /// Finds the oldest bucket holding rows past the cooling boundary.
+    ///
+    /// Uses `data_time` directly (`ORDER BY time ASC LIMIT 1`) instead of
+    /// grouping every coolable row, so a multi-gigabyte hot table returns in
+    /// one index lookup.
     ///
     /// # Errors
     ///
     /// Returns an error when the table cannot be read.
-    pub fn coolable_buckets(
+    pub fn next_coolable_bucket(
         &self,
         dataset_id: &str,
         table: &TableSpec,
         boundary: &str,
-        limit: i64,
-    ) -> Result<Vec<String>, HotError> {
+    ) -> Result<Option<String>, HotError> {
         let width = cooling::key_length(table.granularity) as i64;
         let time = format!("\"{}\"", table.time_column);
         let connection = self.connection(dataset_id)?;
         let guard = lock(&connection)?;
-        let mut statement = guard.prepare(&format!(
-            "SELECT substr({time}, 1, ?1) FROM \"{HOT_TABLE}\" WHERE \"_flush\" IS NULL AND {time} < ?2 GROUP BY 1 ORDER BY 1 ASC LIMIT ?3"
-        ))?;
-        let buckets = statement
-            .query_map(params![width, boundary, limit], |row| row.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(buckets)
+        guard
+            .query_row(
+                &format!(
+                    "SELECT substr({time}, 1, ?1) FROM \"{HOT_TABLE}\" WHERE {time} < ?2 AND \"_flush\" IS NULL ORDER BY {time} ASC LIMIT 1"
+                ),
+                params![width, boundary],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(HotError::Sqlite)
     }
 
     /// Claims every coolable row of one bucket for a pass and reports how many
@@ -290,7 +319,8 @@ impl HotStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the claim cannot be written.
+    /// Returns an error when the bucket key is invalid or the claim cannot be
+    /// written.
     pub fn claim_bucket(
         &self,
         dataset_id: &str,
@@ -299,15 +329,22 @@ impl HotStore {
         boundary: &str,
         pass: i64,
     ) -> Result<i64, HotError> {
-        let width = cooling::key_length(table.granularity) as i64;
+        let Some(next) = bucket_upper_bound(bucket) else {
+            return Err(HotError::Invalid(format!("invalid bucket key {bucket}")));
+        };
+        let upper = if next.as_str() < boundary {
+            next.as_str()
+        } else {
+            boundary
+        };
         let time = format!("\"{}\"", table.time_column);
         let connection = self.connection(dataset_id)?;
         let guard = lock(&connection)?;
         let changed = guard.execute(
             &format!(
-                "UPDATE \"{HOT_TABLE}\" SET \"_flush\" = ?1 WHERE \"_flush\" IS NULL AND {time} < ?2 AND substr({time}, 1, ?3) = ?4"
+                "UPDATE \"{HOT_TABLE}\" SET \"_flush\" = ?1 WHERE {time} >= ?2 AND {time} < ?3 AND \"_flush\" IS NULL"
             ),
-            params![pass, boundary, width, bucket],
+            params![pass, bucket, upper],
         )?;
         Ok(changed as i64)
     }
@@ -368,29 +405,30 @@ impl HotStore {
         Ok(inserted)
     }
 
-    /// Counts rows of one table that crossed the cooling boundary.
+    /// Reports whether any unclaimed row has crossed the cooling boundary.
     ///
     /// # Errors
     ///
     /// Returns an error when the table cannot be read.
-    pub fn coolable_rows(
+    pub fn has_coolable_rows(
         &self,
         dataset_id: &str,
         table: &TableSpec,
         boundary: &str,
-    ) -> Result<i64, HotError> {
+    ) -> Result<bool, HotError> {
+        let time = format!("\"{}\"", table.time_column);
         let connection = self.connection(dataset_id)?;
         let guard = lock(&connection)?;
-        guard
+        let found: Option<i64> = guard
             .query_row(
                 &format!(
-                    "SELECT COUNT(*) FROM \"{HOT_TABLE}\" WHERE \"_flush\" IS NULL AND \"{}\" < ?1",
-                    table.time_column
+                    "SELECT 1 FROM \"{HOT_TABLE}\" WHERE {time} < ?1 AND \"_flush\" IS NULL ORDER BY {time} ASC LIMIT 1"
                 ),
                 [boundary],
                 |row| row.get(0),
             )
-            .map_err(HotError::Sqlite)
+            .optional()?;
+        Ok(found.is_some())
     }
 
     /// Reads the hot window of one table, oldest first.
@@ -546,6 +584,22 @@ pub fn row_json(table: &TableSpec, values: &[Value]) -> serde_json::Map<String, 
         object.insert(column.name.clone(), value.to_json());
     }
     object
+}
+
+/// Exclusive lexicographic upper bound for timestamps beginning with `bucket`.
+///
+/// Normalized timestamps are fixed-width ASCII UTC strings, so incrementing the
+/// last byte (`2026-10-01` -> `2026-10-02`, `2026-10-09` -> `2026-10-0:`)
+/// produces the exact prefix range `[bucket, upper)` that `SQLite` can serve
+/// directly from `data_time`.
+fn bucket_upper_bound(bucket: &str) -> Option<String> {
+    let mut bytes = bucket.as_bytes().to_vec();
+    let last = bytes.last_mut()?;
+    if *last == u8::MAX || !last.is_ascii() {
+        return None;
+    }
+    *last += 1;
+    String::from_utf8(bytes).ok()
 }
 
 fn lock<'a>(
@@ -715,5 +769,77 @@ mod tests {
                 .is_empty(),
             "a rewrite clears the claim so the new version is flushed again"
         );
+    }
+
+    #[test]
+    fn bucket_range_claim_respects_prefix_and_cooling_boundary() {
+        let (_state, store) = store();
+        let mut monthly = klines();
+        monthly.granularity = Granularity::Month;
+        store.create("monthly", &monthly).expect("schema");
+        store
+            .ingest(
+                "monthly",
+                &monthly,
+                &[
+                    row("BTCUSDT", "2026-09-30T23:59:59Z", 1.0),
+                    row("BTCUSDT", "2026-10-01T00:00:00Z", 2.0),
+                    row("BTCUSDT", "2026-10-04T23:59:59Z", 3.0),
+                    row("BTCUSDT", "2026-10-05T00:00:00Z", 4.0),
+                ],
+                &[],
+            )
+            .expect("ingest");
+
+        let boundary = "2026-10-05T00:00:00.000000Z";
+        assert!(
+            store
+                .has_coolable_rows("monthly", &monthly, boundary)
+                .expect("has coolable")
+        );
+        assert_eq!(
+            store
+                .next_coolable_bucket("monthly", &monthly, boundary)
+                .expect("next")
+                .as_deref(),
+            Some("2026-09")
+        );
+        // Bucket ending in '9' uses ':' as its exclusive ASCII prefix upper bound.
+        assert_eq!(
+            store
+                .claim_bucket("monthly", &monthly, "2026-09", boundary, 1)
+                .expect("claim september"),
+            1
+        );
+        assert_eq!(
+            store
+                .next_coolable_bucket("monthly", &monthly, boundary)
+                .expect("next october")
+                .as_deref(),
+            Some("2026-10")
+        );
+        // Straddling bucket is clamped at the cooling boundary.
+        assert_eq!(
+            store
+                .claim_bucket("monthly", &monthly, "2026-10", boundary, 2)
+                .expect("claim october"),
+            2
+        );
+        assert!(
+            !store
+                .has_coolable_rows("monthly", &monthly, boundary)
+                .expect("boundary row stays hot")
+        );
+    }
+
+    #[test]
+    fn ensure_flush_index_backfills_legacy_tables_idempotently() {
+        let state = TempDir::new().expect("state directory");
+        let store = HotStore::new(state.path().to_path_buf()).expect("store");
+        store.apply_schema("legacy", &klines()).expect("schema");
+        store.ensure_flush_index("legacy").expect("creates index");
+        store
+            .ensure_flush_index("legacy")
+            .expect("idempotent second call");
     }
 }

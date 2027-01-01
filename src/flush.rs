@@ -8,6 +8,7 @@
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use crate::cold::{self, ColdObjectMetadata, ColdStore, object_key};
 use crate::cooling::{self, Cadence};
@@ -46,7 +47,19 @@ pub fn cooling_boundary(now: DateTime<Utc>, cadence: Cadence) -> String {
     cooling::boundary(now, cadence).to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-/// Runs one cooling pass over a dataset.
+async fn run_blocking<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("cooling blocking task failed: {error}"))?
+}
+
+/// Runs one cooling pass over a dataset, optionally acquiring one fair FIFO
+/// permit per bucket from `bucket_permits` so large datasets yield between
+/// buckets and never starve smaller datasets.
 ///
 /// # Errors
 ///
@@ -57,29 +70,48 @@ pub async fn run_pass(
     cold_store: &dyn ColdStore,
     dataset_id: &str,
     trigger: &str,
+    bucket_permits: Option<&Semaphore>,
 ) -> Result<FlushReport, String> {
-    let pass = database
-        .begin_pass(dataset_id, trigger)
-        .map_err(|error| error.to_string())?;
-    match cool(database, cold_store, dataset_id, &pass).await {
-        Ok(report) => {
+    let pass = {
+        let database = database.clone();
+        let dataset_id = dataset_id.to_owned();
+        let trigger = trigger.to_owned();
+        run_blocking(move || {
             database
-                .finish_pass(
-                    &pass.id,
-                    "completed",
-                    report.partitions,
-                    report.rows,
-                    report.bytes as i64,
-                    "",
-                )
-                .map_err(|error| error.to_string())?;
+                .begin_pass(&dataset_id, &trigger)
+                .map_err(|error| error.to_string())
+        })
+        .await?
+    };
+    match cool(database, cold_store, dataset_id, &pass, bucket_permits).await {
+        Ok(report) => {
+            let database = database.clone();
+            let pass_id = pass.id.clone();
+            let partitions = report.partitions;
+            let rows = report.rows;
+            let bytes = report.bytes as i64;
+            run_blocking(move || {
+                database
+                    .finish_pass(&pass_id, "completed", partitions, rows, bytes, "")
+                    .map_err(|error| error.to_string())
+            })
+            .await?;
             Ok(report)
         }
         Err(message) => {
-            if let Ok(Some(dataset)) = database.dataset(dataset_id) {
-                let _ = database.hot().release(&dataset.id, pass.pass);
-            }
-            let _ = database.finish_pass(&pass.id, "failed", 0, 0, 0, &message);
+            let database = database.clone();
+            let dataset_id = dataset_id.to_owned();
+            let pass_id = pass.id.clone();
+            let pass_number = pass.pass;
+            let failure = message.clone();
+            let _ = run_blocking(move || {
+                if let Ok(Some(dataset)) = database.dataset(&dataset_id) {
+                    let _ = database.hot().release(&dataset.id, pass_number);
+                }
+                let _ = database.finish_pass(&pass_id, "failed", 0, 0, 0, &failure);
+                Ok(())
+            })
+            .await;
             Err(message)
         }
     }
@@ -90,14 +122,26 @@ async fn cool(
     cold_store: &dyn ColdStore,
     dataset_id: &str,
     pass: &Flush,
+    bucket_permits: Option<&Semaphore>,
 ) -> Result<FlushReport, String> {
-    let dataset = database
-        .dataset(dataset_id)
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("unknown dataset {dataset_id}"))?;
-    let hot = database.hot();
-    hot.release_stale_claims(&dataset.id, pass.pass)
-        .map_err(|error| error.to_string())?;
+    let dataset = {
+        let database = database.clone();
+        let dataset_id = dataset_id.to_owned();
+        let pass_number = pass.pass;
+        run_blocking(move || {
+            let dataset = database
+                .dataset(&dataset_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("unknown dataset {dataset_id}"))?;
+            let hot = database.hot();
+            hot.ensure_flush_index(&dataset.id)
+                .map_err(|error| error.to_string())?;
+            hot.release_stale_claims(&dataset.id, pass_number)
+                .map_err(|error| error.to_string())?;
+            Ok(dataset)
+        })
+        .await?
+    };
     let boundary = cooling_boundary(Utc::now(), dataset.cadence);
     let mut report = FlushReport {
         pass: pass.pass,
@@ -105,19 +149,33 @@ async fn cool(
     };
     let mut rewritten = 0_i64;
     while rewritten < PARTITIONS_PER_PASS && report.rows < ROWS_PER_PASS {
-        let buckets = hot
-            .coolable_buckets(
-                &dataset.id,
-                &dataset.table,
-                &boundary,
-                PARTITIONS_PER_PASS - rewritten,
-            )
-            .map_err(|error| error.to_string())?;
-        let Some(bucket) = buckets.first() else {
+        let bucket = {
+            let hot = database.hot().clone();
+            let id = dataset.id.clone();
+            let table = dataset.table.clone();
+            let boundary = boundary.clone();
+            run_blocking(move || {
+                hot.next_coolable_bucket(&id, &table, &boundary)
+                    .map_err(|error| error.to_string())
+            })
+            .await?
+        };
+        let Some(bucket) = bucket else {
             break;
         };
-        let Some(written) =
-            rewrite(database, &dataset, cold_store, bucket, &boundary, pass.pass).await?
+        let _permit = match bucket_permits {
+            Some(permits) => Some(
+                permits
+                    .acquire()
+                    .await
+                    .map_err(|_| "cooling scheduler shut down".to_owned())?,
+            ),
+            None => None,
+        };
+        let Some(written) = rewrite(
+            database, &dataset, cold_store, &bucket, &boundary, pass.pass,
+        )
+        .await?
         else {
             break;
         };
@@ -135,6 +193,15 @@ struct Rewritten {
     bytes: u64,
 }
 
+/// Encoded cold partition ready for upload, with decoded rows already dropped.
+struct EncodedPartition {
+    body: Vec<u8>,
+    sha256: String,
+    rows: i64,
+    min_time: String,
+    max_time: String,
+}
+
 /// Rewrites the cold object of one bucket from the hot rows that cooled out of
 /// the window, merged with whatever the object already holds.
 async fn rewrite(
@@ -145,20 +212,34 @@ async fn rewrite(
     boundary: &str,
     pass: i64,
 ) -> Result<Option<Rewritten>, String> {
-    let hot = database.hot();
-    let claimed = hot
-        .claim_bucket(&dataset.id, &dataset.table, bucket, boundary, pass)
-        .map_err(|error| error.to_string())?;
+    let path = format!("{bucket}.parquet");
+    let (claimed, has_existing) = {
+        let database = database.clone();
+        let dataset = dataset.clone();
+        let bucket = bucket.to_owned();
+        let boundary = boundary.to_owned();
+        let path = path.clone();
+        run_blocking(move || {
+            let claimed = database
+                .hot()
+                .claim_bucket(&dataset.id, &dataset.table, &bucket, &boundary, pass)
+                .map_err(|error| error.to_string())?;
+            if claimed == 0 {
+                return Ok((0, false));
+            }
+            let has_existing = database
+                .cold_file(&dataset.id, &path)
+                .map_err(|error| error.to_string())?
+                .is_some();
+            Ok((claimed, has_existing))
+        })
+        .await?
+    };
     if claimed == 0 {
         return Ok(None);
     }
-    let path = format!("{bucket}.parquet");
     let key = object_key(&dataset.id, &path);
-    if database
-        .cold_file(&dataset.id, &path)
-        .map_err(|error| error.to_string())?
-        .is_some()
-    {
+    if has_existing {
         let object = cold_store
             .get_object(&key)
             .await
@@ -170,28 +251,61 @@ async fn rewrite(
             .await
             .map_err(|error| format!("read {path} failed: {error}"))?
             .into_bytes();
-        let rows =
-            cold::parquet_to_rows(&dataset.table, &body).map_err(|error| error.to_string())?;
-        hot.merge_partition(&dataset.id, &dataset.table, &rows, pass)
-            .map_err(|error| error.to_string())?;
+        let hot = database.hot().clone();
+        let dataset = dataset.clone();
+        run_blocking(move || {
+            let rows =
+                cold::parquet_to_rows(&dataset.table, &body).map_err(|error| error.to_string())?;
+            hot.merge_partition(&dataset.id, &dataset.table, &rows, pass)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+        .await?;
     }
-    let rows = hot
-        .claimed(&dataset.id, &dataset.table, pass)
-        .map_err(|error| error.to_string())?;
-    if rows.len() > MAX_PARTITION_ROWS {
-        return Err(format!(
-            "partition {bucket} holds {} rows, too many for one object; declare a finer granularity",
-            rows.len()
-        ));
-    }
-    let values = rows.clone();
-    let body = cold::rows_to_parquet(&dataset.table, &values).map_err(|error| error.to_string())?;
-    let sha256 = sha256_hex(&body);
-    let size = body.len() as u64;
+    let encoded = {
+        let hot = database.hot().clone();
+        let dataset = dataset.clone();
+        let bucket = bucket.to_owned();
+        run_blocking(move || {
+            let rows = hot
+                .claimed(&dataset.id, &dataset.table, pass)
+                .map_err(|error| error.to_string())?;
+            if rows.len() > MAX_PARTITION_ROWS {
+                return Err(format!(
+                    "partition {bucket} holds {} rows, too many for one object; declare a finer granularity",
+                    rows.len()
+                ));
+            }
+            let time_index = hot::time_index(&dataset.table);
+            let mut stamps = rows
+                .iter()
+                .filter_map(|values| match values.get(time_index) {
+                    Some(Value::Timestamp(value)) => Some(value.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            stamps.sort_unstable();
+            let min_time = stamps.first().copied().unwrap_or_default().to_owned();
+            let max_time = stamps.last().copied().unwrap_or_default().to_owned();
+            let body = cold::rows_to_parquet(&dataset.table, &rows)
+                .map_err(|error| error.to_string())?;
+            let sha256 = sha256_hex(&body);
+            Ok(EncodedPartition {
+                body,
+                sha256,
+                rows: rows.len() as i64,
+                min_time,
+                max_time,
+            })
+        })
+        .await?
+    };
+    let size = encoded.body.len() as u64;
+    let sha256 = encoded.sha256;
     cold_store
         .put_object(
             &key,
-            body,
+            encoded.body,
             &ColdObjectMetadata {
                 sha256: sha256.clone(),
             },
@@ -206,39 +320,42 @@ async fn rewrite(
     if head.size != size || head.sha256.as_deref() != Some(sha256.as_str()) {
         return Err(format!("verify {path} failed: checksum mismatch"));
     }
-    let revision = database
-        .next_revision(&dataset.id)
-        .map_err(|error| error.to_string())?;
-    let time_index = hot::time_index(&dataset.table);
-    let mut stamps = rows
-        .iter()
-        .filter_map(|values| match values.get(time_index) {
-            Some(Value::Timestamp(value)) => Some(value.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    stamps.sort_unstable();
-    database
-        .record_partition(
-            &dataset.id,
-            &ColdFile {
-                dataset_id: dataset.id.clone(),
-                revision,
-                path: path.clone(),
-                bucket: bucket.to_owned(),
-                rows: rows.len() as i64,
-                bytes: size,
-                sha256,
-                min_time: stamps.first().copied().unwrap_or_default().to_owned(),
-                max_time: stamps.last().copied().unwrap_or_default().to_owned(),
-                created_at: Utc::now().timestamp(),
-            },
-        )
-        .map_err(|error| error.to_string())?;
-    hot.purge(&dataset.id, pass)
-        .map_err(|error| error.to_string())?;
+    let rows_written = encoded.rows;
+    let database = database.clone();
+    let dataset_id = dataset.id.clone();
+    let bucket = bucket.to_owned();
+    let min_time = encoded.min_time;
+    let max_time = encoded.max_time;
+    run_blocking(move || {
+        let revision = database
+            .next_revision(&dataset_id)
+            .map_err(|error| error.to_string())?;
+        database
+            .record_partition(
+                &dataset_id,
+                &ColdFile {
+                    dataset_id: dataset_id.clone(),
+                    revision,
+                    path,
+                    bucket,
+                    rows: rows_written,
+                    bytes: size,
+                    sha256,
+                    min_time,
+                    max_time,
+                    created_at: Utc::now().timestamp(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        database
+            .hot()
+            .purge(&dataset_id, pass)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .await?;
     Ok(Some(Rewritten {
-        rows: rows.len() as i64,
+        rows: rows_written,
         bytes: size,
     }))
 }
@@ -408,7 +525,7 @@ mod tests {
         .expect("ingest");
 
         let cold = FakeColdStore::default();
-        let report = run_pass(&database, &cold, "bars", "manual")
+        let report = run_pass(&database, &cold, "bars", "manual", None)
             .await
             .expect("flush");
         assert_eq!(report.partitions, 2, "one object per bucket");
@@ -448,7 +565,7 @@ mod tests {
                 &[],
             )
             .expect("ingest");
-        run_pass(&database, &cold, "bars", "manual")
+        run_pass(&database, &cold, "bars", "manual", None)
             .await
             .expect("flush");
 
@@ -505,7 +622,7 @@ mod tests {
             )
             .expect("ingest");
 
-        let error = run_pass(&database, &BrokenStore, "bars", "manual")
+        let error = run_pass(&database, &BrokenStore, "bars", "manual", None)
             .await
             .expect_err("upload fails");
         assert!(error.contains("upload"), "{error}");
@@ -545,7 +662,7 @@ mod tests {
         )
         .expect("ingest");
         let cold = FakeColdStore::default();
-        run_pass(&database, &cold, "bars", "manual")
+        run_pass(&database, &cold, "bars", "manual", None)
             .await
             .expect("first flush");
 
@@ -556,7 +673,7 @@ mod tests {
             &[],
         )
         .expect("rewrite");
-        let report = run_pass(&database, &cold, "bars", "manual")
+        let report = run_pass(&database, &cold, "bars", "manual", None)
             .await
             .expect("second flush");
         assert_eq!(report.partitions, 1, "the same partition is rewritten");
@@ -587,7 +704,7 @@ mod tests {
         )
         .expect("ingest");
         let cold = FakeColdStore::default();
-        run_pass(&database, &cold, "bars", "manual")
+        run_pass(&database, &cold, "bars", "manual", None)
             .await
             .expect("first flush");
 
@@ -598,7 +715,7 @@ mod tests {
             &[],
         )
         .expect("backfill");
-        let report = run_pass(&database, &cold, "bars", "manual")
+        let report = run_pass(&database, &cold, "bars", "manual", None)
             .await
             .expect("second flush");
         assert_eq!(report.rows, 3, "old and new rows travel together");
@@ -631,7 +748,7 @@ mod tests {
         );
 
         let cold = FakeColdStore::default();
-        let report = run_pass(&database, &cold, "bars", "manual")
+        let report = run_pass(&database, &cold, "bars", "manual", None)
             .await
             .expect("flush");
         assert_eq!(report.rows, 1, "the released row is cooled again");
