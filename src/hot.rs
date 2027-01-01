@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use serde_json::{Map, Value as Json};
 
@@ -56,6 +56,7 @@ pub enum HotError {
 pub struct HotStore {
     directory: Arc<PathBuf>,
     connections: Arc<Mutex<HashMap<String, Arc<Mutex<Connection>>>>>,
+    read_connections: Arc<Mutex<HashMap<String, Arc<Mutex<Connection>>>>>,
 }
 
 impl std::fmt::Debug for HotStore {
@@ -75,6 +76,7 @@ impl HotStore {
         Ok(Self {
             directory: Arc::new(directory),
             connections: Arc::new(Mutex::new(HashMap::new())),
+            read_connections: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -100,10 +102,11 @@ impl HotStore {
     /// Returns an error when the hot database cannot be opened or written.
     pub fn apply_schema(&self, dataset_id: &str, table: &TableSpec) -> Result<(), HotError> {
         let connection = self.connection(dataset_id)?;
-        let guard = lock(&connection)?;
+        let mut guard = lock(&connection)?;
         for statement in schema::create_statements(table) {
             guard.execute_batch(&statement)?;
         }
+        seed_row_count_meta(&mut guard)?;
         Ok(())
     }
 
@@ -260,21 +263,57 @@ impl HotStore {
         table: &TableSpec,
         boundary: &str,
     ) -> Result<HotStat, HotError> {
-        let connection = self.connection(dataset_id)?;
+        let connection = self.read_connection(dataset_id)?;
         let guard = lock(&connection)?;
         let time = format!("\"{}\"", table.time_column);
-        let (rows, oldest, newest): (i64, Option<String>, Option<String>) = guard.query_row(
-            &format!("SELECT COUNT(*), MIN({time}), MAX({time}) FROM \"{HOT_TABLE}\""),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let coolable_rows = guard.query_row(
-            &format!(
-                "SELECT COUNT(*) FROM \"{HOT_TABLE}\" WHERE \"_flush\" IS NULL AND {time} < ?1"
-            ),
-            [boundary],
-            |row| row.get(0),
-        )?;
+        let rows: i64 = match guard
+            .query_row(
+                "SELECT \"row_count\" FROM \"_meta\" WHERE \"id\" = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(Some(count)) => count,
+            _ => guard.query_row(
+                &format!("SELECT COUNT(*) FROM \"{HOT_TABLE}\""),
+                [],
+                |row| row.get(0),
+            )?,
+        };
+        let oldest: Option<String> = guard
+            .query_row(
+                &format!("SELECT {time} FROM \"{HOT_TABLE}\" ORDER BY {time} ASC LIMIT 1"),
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let newest: Option<String> = guard
+            .query_row(
+                &format!("SELECT {time} FROM \"{HOT_TABLE}\" ORDER BY {time} DESC LIMIT 1"),
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let coolable_rows = if rows <= 0 || oldest.as_deref().is_none_or(|value| value >= boundary)
+        {
+            0
+        } else if newest.as_deref().is_some_and(|value| value < boundary) {
+            let flushed: i64 = guard.query_row(
+                &format!("SELECT COUNT(*) FROM \"{HOT_TABLE}\" WHERE \"_flush\" IS NOT NULL"),
+                [],
+                |row| row.get(0),
+            )?;
+            (rows - flushed).max(0)
+        } else {
+            guard.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM \"{HOT_TABLE}\" WHERE \"_flush\" IS NULL AND {time} < ?1"
+                ),
+                [boundary],
+                |row| row.get(0),
+            )?
+        };
         Ok(HotStat {
             rows,
             coolable_rows,
@@ -566,6 +605,74 @@ impl HotStore {
         connections.insert(dataset_id.to_owned(), Arc::clone(&connection));
         Ok(connection)
     }
+
+    fn read_connection(&self, dataset_id: &str) -> Result<Arc<Mutex<Connection>>, HotError> {
+        let mut connections = self
+            .read_connections
+            .lock()
+            .map_err(|_| HotError::Poisoned)?;
+        if let Some(connection) = connections.get(dataset_id) {
+            return Ok(Arc::clone(connection));
+        }
+        let path = self.database_path(dataset_id);
+        let connection = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )?;
+        let connection = Arc::new(Mutex::new(connection));
+        connections.insert(dataset_id.to_owned(), Arc::clone(&connection));
+        Ok(connection)
+    }
+}
+
+fn seed_row_count_meta(connection: &mut Connection) -> Result<(), HotError> {
+    let exists: Option<i64> = connection
+        .query_row(
+            "SELECT \"row_count\" FROM \"_meta\" WHERE \"id\" = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let seeded: Option<i64> = transaction
+        .query_row(
+            "SELECT \"row_count\" FROM \"_meta\" WHERE \"id\" = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if seeded.is_none() {
+        let has_any: Option<i64> = transaction
+            .query_row(
+                &format!("SELECT 1 FROM \"{HOT_TABLE}\" LIMIT 1"),
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let count: i64 = if has_any.is_some() {
+            transaction.query_row(
+                &format!("SELECT COUNT(*) FROM \"{HOT_TABLE}\""),
+                [],
+                |row| row.get(0),
+            )?
+        } else {
+            0
+        };
+        transaction.execute(
+            "INSERT OR IGNORE INTO \"_meta\" (\"id\", \"row_count\") VALUES (1, ?1)",
+            [count],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 /// The index of the timestamp column inside the declared columns.
@@ -841,5 +948,133 @@ mod tests {
         store
             .ensure_flush_index("legacy")
             .expect("idempotent second call");
+    }
+
+    #[test]
+    fn row_count_meta_tracks_inserts_upserts_merges_deletes_and_legacy_seeding() {
+        let (state, store) = store();
+        let table = klines();
+
+        // Empty table stats
+        let empty = store
+            .stats("demo", &table, "2026-10-02T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(empty.rows, 0);
+        assert_eq!(empty.coolable_rows, 0);
+        assert_eq!(empty.oldest_time, None);
+        assert_eq!(empty.newest_time, None);
+
+        // Insert 2 rows + upsert conflict on existing row (count must stay 2, not 3)
+        store
+            .ingest(
+                "demo",
+                &table,
+                &[
+                    row("BTC", "2026-10-01T01:00:00Z", 100.0),
+                    row("ETH", "2026-10-02T01:00:00Z", 200.0),
+                ],
+                &[],
+            )
+            .expect("insert");
+        store
+            .ingest(
+                "demo",
+                &table,
+                &[row("BTC", "2026-10-01T01:00:00Z", 105.0)],
+                &[],
+            )
+            .expect("upsert conflict");
+
+        let partial = store
+            .stats("demo", &table, "2026-10-02T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(partial.rows, 2);
+        assert_eq!(partial.coolable_rows, 1);
+        assert_eq!(
+            partial.oldest_time.as_deref(),
+            Some("2026-10-01T01:00:00.000000Z")
+        );
+        assert_eq!(
+            partial.newest_time.as_deref(),
+            Some("2026-10-02T01:00:00.000000Z")
+        );
+
+        // Boundary beyond newest -> all rows coolable via O(1) short-circuit
+        let all_coolable = store
+            .stats("demo", &table, "2026-10-03T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(all_coolable.rows, 2);
+        assert_eq!(all_coolable.coolable_rows, 2);
+
+        // Boundary before oldest -> 0 coolable via O(1) short-circuit
+        let none_coolable = store
+            .stats("demo", &table, "2026-10-01T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(none_coolable.rows, 2);
+        assert_eq!(none_coolable.coolable_rows, 0);
+
+        // Claim & purge one bucket -> count decrements to 1
+        let claimed = store
+            .claim_bucket(
+                "demo",
+                &table,
+                "2026-10-01",
+                "2026-10-02T00:00:00.000000Z",
+                1,
+            )
+            .expect("claim");
+        assert_eq!(claimed, 1);
+        let while_claimed = store
+            .stats("demo", &table, "2026-10-03T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(while_claimed.rows, 2);
+        assert_eq!(while_claimed.coolable_rows, 1);
+        store.purge("demo", 1).expect("purge");
+
+        let after_purge = store
+            .stats("demo", &table, "2026-10-03T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(after_purge.rows, 1);
+        assert_eq!(after_purge.coolable_rows, 1);
+
+        // Explicit delete -> count decrements to 0
+        store
+            .ingest(
+                "demo",
+                &table,
+                &[],
+                &[
+                    serde_json::json!({ "symbol": "ETH", "updated_at": "2026-10-02T01:00:00Z" })
+                        .as_object()
+                        .expect("object")
+                        .clone(),
+                ],
+            )
+            .expect("delete");
+        let after_delete = store
+            .stats("demo", &table, "2026-10-03T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(after_delete.rows, 0);
+        assert_eq!(after_delete.coolable_rows, 0);
+
+        // Legacy database without _meta gets seeded accurately on apply_schema
+        {
+            let conn =
+                rusqlite::Connection::open(state.path().join("legacy.sqlite3")).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE \"data\" (\"_flush\" INTEGER, \"symbol\" TEXT NOT NULL, \"updated_at\" TEXT NOT NULL, \"close\" REAL NOT NULL);
+                 CREATE UNIQUE INDEX \"data_primary_key\" ON \"data\" (\"symbol\", \"updated_at\");
+                 CREATE INDEX \"data_time\" ON \"data\" (\"updated_at\");
+                 INSERT INTO \"data\" VALUES (NULL, 'A', '2026-10-01T00:00:00.000000Z', 1.0);
+                 INSERT INTO \"data\" VALUES (NULL, 'B', '2026-10-01T01:00:00.000000Z', 2.0);",
+            )
+            .expect("legacy setup");
+        }
+        store.apply_schema("legacy", &table).expect("apply_schema");
+        let legacy_stats = store
+            .stats("legacy", &table, "2026-10-02T00:00:00.000000Z")
+            .expect("stats");
+        assert_eq!(legacy_stats.rows, 2);
+        assert_eq!(legacy_stats.coolable_rows, 2);
     }
 }

@@ -257,13 +257,16 @@ struct DatasetView {
     table: TableView,
 }
 
-fn dataset_view(database: &Database, id: &str) -> Result<DatasetView, ApiError> {
-    let dataset = database.dataset(id)?.ok_or_else(ApiError::not_found)?;
-    let boundary = cooling_boundary(Utc::now(), dataset.cadence);
+fn dataset_view_from(
+    database: &Database,
+    dataset: crate::db::Dataset,
+    cold: crate::db::ColdSummary,
+    now: chrono::DateTime<Utc>,
+) -> Result<DatasetView, ApiError> {
+    let boundary = cooling_boundary(now, dataset.cadence);
     let stats = database
         .hot()
         .stats(&dataset.id, &dataset.table, &boundary)?;
-    let cold = database.cold_summary(&dataset.id)?;
     Ok(DatasetView {
         id: dataset.id,
         name: dataset.name,
@@ -288,12 +291,22 @@ fn dataset_view(database: &Database, id: &str) -> Result<DatasetView, ApiError> 
     })
 }
 
+fn dataset_view(database: &Database, id: &str) -> Result<DatasetView, ApiError> {
+    let dataset = database.dataset(id)?.ok_or_else(ApiError::not_found)?;
+    let cold = database.cold_summary(&dataset.id)?;
+    dataset_view_from(database, dataset, cold, Utc::now())
+}
+
 async fn list_datasets(State(state): State<AppState>) -> Result<Json<Vec<DatasetView>>, ApiError> {
     let database = state.database;
     let views = run_blocking(move || {
-        let mut views = Vec::new();
-        for dataset in database.list_datasets()? {
-            views.push(dataset_view(&database, &dataset.id)?);
+        let now = Utc::now();
+        let datasets = database.list_datasets()?;
+        let mut summaries = database.cold_summaries()?;
+        let mut views = Vec::with_capacity(datasets.len());
+        for dataset in datasets {
+            let cold = summaries.remove(&dataset.id).unwrap_or_default();
+            views.push(dataset_view_from(&database, dataset, cold, now)?);
         }
         Ok(views)
     })
