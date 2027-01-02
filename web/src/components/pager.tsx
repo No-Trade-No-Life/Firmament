@@ -13,19 +13,41 @@ export type PagedTable = {
   nextPage(): void
 }
 
-export function Pager({ table, label }: { table: PagedTable; label: string }) {
-  const page = table.state.pagination.pageIndex + 1
+export function Pager({ table, total, unit }: { table: PagedTable; total: number; unit: string }) {
+  const { pageIndex, pageSize } = table.state.pagination
+  const page = pageIndex + 1
   const count = Math.max(table.getPageCount(), 1)
-  return <div className="flex items-center justify-between gap-2 pt-2 text-xs text-muted-foreground">
-    <span>{label}</span>
-    <div className="flex items-center gap-1">
-      <span>{page} / {count}</span>
-      <Button type="button" size="icon-sm" variant="ghost" aria-label="previous" disabled={!table.getCanPreviousPage()} onClick={() => table.previousPage()}>
-        <ChevronLeftIcon />
-      </Button>
-      <Button type="button" size="icon-sm" variant="ghost" aria-label="next" disabled={!table.getCanNextPage()} onClick={() => table.nextPage()}>
-        <ChevronRightIcon />
-      </Button>
+  const start = total === 0 ? 0 : pageIndex * pageSize + 1
+  const end = Math.min(total, (pageIndex + 1) * pageSize)
+
+  return (
+    <div className="flex items-center justify-between gap-3 border-t px-4 py-2 text-xs text-muted-foreground tabular-nums">
+      <span>
+        {total === 0 ? `0 ${unit}` : `${start}–${end} / ${total.toLocaleString()} ${unit}`}
+      </span>
+      <div className="flex items-center gap-1">
+        <span className="px-1.5">{page} / {count}</span>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="outline"
+          aria-label="previous"
+          disabled={!table.getCanPreviousPage()}
+          onClick={() => table.previousPage()}
+        >
+          <ChevronLeftIcon />
+        </Button>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="outline"
+          aria-label="next"
+          disabled={!table.getCanNextPage()}
+          onClick={() => table.nextPage()}
+        >
+          <ChevronRightIcon />
+        </Button>
+      </div>
     </div>
-  </div>
+  )
 }

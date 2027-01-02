@@ -15,6 +15,7 @@ export type ColumnDraft = {
 export const COLUMN_TYPES: ColumnType[] = ["text", "timestamp", "integer", "real", "boolean"]
 
 const NAME_PATTERN = /^[a-z][a-z0-9_]*$/
+const DATASET_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/
 
 export const blankColumn = (): ColumnDraft => ({ name: "", type: "text", primaryKey: false, timeColumn: false, nullable: false })
 
@@ -24,6 +25,30 @@ export const starterColumns = (): ColumnDraft[] => [
   { ...blankColumn(), name: "symbol", primaryKey: true },
   { ...blankColumn(), name: "updated_at", type: "timestamp", primaryKey: true, timeColumn: true },
 ]
+
+export const marketBarColumns = (): ColumnDraft[] => [
+  { ...blankColumn(), name: "symbol", type: "text", primaryKey: true },
+  { ...blankColumn(), name: "open_time", type: "timestamp", primaryKey: true, timeColumn: true },
+  { ...blankColumn(), name: "open", type: "real" },
+  { ...blankColumn(), name: "high", type: "real" },
+  { ...blankColumn(), name: "low", type: "real" },
+  { ...blankColumn(), name: "close", type: "real" },
+  { ...blankColumn(), name: "volume", type: "real" },
+]
+
+export const eventLogColumns = (): ColumnDraft[] => [
+  { ...blankColumn(), name: "event_id", type: "text", primaryKey: true },
+  { ...blankColumn(), name: "created_at", type: "timestamp", primaryKey: true, timeColumn: true },
+  { ...blankColumn(), name: "kind", type: "text" },
+  { ...blankColumn(), name: "payload", type: "text", nullable: true },
+]
+
+export function datasetIdProblem(id: string, t: Pick<Copy, "datasetIdInvalid">): string | null {
+  const trimmed = id.trim()
+  if (trimmed === "") return null
+  if (!DATASET_ID_PATTERN.test(trimmed)) return t.datasetIdInvalid
+  return null
+}
 
 // The rules mirror schema::validate exactly, so anything the editor accepts is
 // a table the server accepts. Returns the first problem, or null.
