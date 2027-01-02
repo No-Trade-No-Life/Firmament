@@ -12,17 +12,16 @@ import {
 import {
   DatabaseIcon,
   FlameIcon,
-  HardDriveDownloadIcon,
   LayoutGridIcon,
   PlusIcon,
   SearchIcon,
   TablePropertiesIcon,
 } from "lucide-react"
-import { Link, useNavigate } from "react-router-dom"
+import { useNavigate } from "react-router-dom"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
-import { Button, buttonVariants } from "@/components/ui/button"
+import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -152,14 +151,6 @@ export function DatasetsPage({ auth, t, isRoot }: { auth: AuthSdk; t: Copy; isRo
           header: () => null,
           cell: ({ row }) => (
             <div className="flex items-center justify-end gap-1" onClick={(event) => event.stopPropagation()}>
-              <Link
-                to={`/sync?create=${encodeURIComponent(row.original.id)}`}
-                className={buttonVariants({ variant: "ghost", size: "icon-xs" })}
-                aria-label={t.createSyncerForDataset}
-                title={t.createSyncerForDataset}
-              >
-                <HardDriveDownloadIcon />
-              </Link>
               {isRoot && <FlushButton auth={auth} dataset={row.original} t={t} />}
             </div>
           ),

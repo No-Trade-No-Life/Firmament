@@ -1,5 +1,5 @@
 //! The control plane: datasets and their declared schemas, the cold catalog,
-//! flush bookkeeping, write tokens, the audit trail, syncers and Linkit state.
+//! flush bookkeeping, write tokens, the audit trail and Linkit state.
 //!
 //! The data itself never lives here. A dataset owns one hot `SQLite` database
 //! (see [`crate::hot`]) and an append-only tree of Parquet objects in the cold
@@ -107,25 +107,6 @@ pub struct Flush {
     pub created_at: i64,
     /// End timestamp.
     pub finished_at: Option<i64>,
-}
-
-/// A user's mirror subscription of one dataset.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Syncer {
-    /// Syncer id.
-    pub id: String,
-    /// Owning user.
-    pub owner_id: String,
-    /// Display name.
-    pub name: String,
-    /// Mirrored dataset.
-    pub dataset_id: String,
-    /// Highest partition revision this mirror saw.
-    pub last_revision: i64,
-    /// Creation timestamp.
-    pub created_at: i64,
-    /// Last successful mirror timestamp.
-    pub last_synced_at: Option<i64>,
 }
 
 /// Linkit delivery state of one user.
@@ -350,16 +331,7 @@ impl Database {
                 created_at INTEGER NOT NULL,
                 UNIQUE(dataset_id, sha256)
             );
-            CREATE TABLE IF NOT EXISTS syncers (
-                id TEXT PRIMARY KEY NOT NULL,
-                owner_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                dataset_id TEXT NOT NULL REFERENCES datasets(id),
-                last_revision INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                last_synced_at INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS syncers_owner_id_idx ON syncers(owner_id);
+            DROP TABLE IF EXISTS syncers;
             CREATE TABLE IF NOT EXISTS linkit_settings (
                 owner_id TEXT PRIMARY KEY NOT NULL,
                 bot_id TEXT NOT NULL,
@@ -669,88 +641,6 @@ impl Database {
             )
             .optional()
             .map_err(DatabaseError::Sqlite)
-    }
-
-    pub fn list_syncers(&self, owner_id: Option<&str>) -> Result<Vec<Syncer>, DatabaseError> {
-        let connection = self.connection()?;
-        let columns = "SELECT id, owner_id, name, dataset_id, last_revision, created_at, last_synced_at FROM syncers";
-        match owner_id {
-            Some(owner_id) => {
-                let mut statement = connection.prepare(&format!(
-                    "{columns} WHERE owner_id = ?1 ORDER BY created_at DESC, rowid DESC"
-                ))?;
-                statement
-                    .query_map([owner_id], syncer_from_row)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(DatabaseError::Sqlite)
-            }
-            None => {
-                let mut statement = connection
-                    .prepare(&format!("{columns} ORDER BY created_at DESC, rowid DESC"))?;
-                statement
-                    .query_map([], syncer_from_row)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(DatabaseError::Sqlite)
-            }
-        }
-    }
-
-    pub fn get_syncer(&self, id: &str) -> Result<Option<Syncer>, DatabaseError> {
-        self.connection()?
-            .query_row(
-                "SELECT id, owner_id, name, dataset_id, last_revision, created_at, last_synced_at FROM syncers WHERE id = ?1",
-                [id],
-                syncer_from_row,
-            )
-            .optional()
-            .map_err(DatabaseError::Sqlite)
-    }
-
-    pub fn create_syncer(
-        &self,
-        owner_id: &str,
-        name: &str,
-        dataset_id: &str,
-    ) -> Result<Syncer, DatabaseError> {
-        let syncer = Syncer {
-            id: Uuid::new_v4().to_string(),
-            owner_id: owner_id.to_owned(),
-            name: name.to_owned(),
-            dataset_id: dataset_id.to_owned(),
-            last_revision: 0,
-            created_at: Utc::now().timestamp(),
-            last_synced_at: None,
-        };
-        self.connection()?.execute(
-            "INSERT INTO syncers(id, owner_id, name, dataset_id, last_revision, created_at, last_synced_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
-            params![syncer.id, syncer.owner_id, syncer.name, syncer.dataset_id, syncer.last_revision, syncer.created_at],
-        )?;
-        Ok(syncer)
-    }
-
-    pub fn delete_syncer(&self, id: &str) -> Result<bool, DatabaseError> {
-        let changed = self
-            .connection()?
-            .execute("DELETE FROM syncers WHERE id = ?1", [id])?;
-        Ok(changed == 1)
-    }
-
-    /// Records a mirrored revision on a syncer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the row cannot be updated.
-    pub fn mark_syncer_synced(
-        &self,
-        id: &str,
-        timestamp: i64,
-        revision: i64,
-    ) -> Result<Option<Syncer>, DatabaseError> {
-        self.connection()?.execute(
-            "UPDATE syncers SET last_synced_at = ?2, last_revision = MAX(last_revision, ?3) WHERE id = ?1",
-            params![id, timestamp, revision],
-        )?;
-        self.get_syncer(id)
     }
 
     pub fn linkit_status(&self, owner_id: &str) -> Result<LinkitStatus, DatabaseError> {
@@ -1143,18 +1033,6 @@ fn dataset_from_row(row: &Row<'_>) -> rusqlite::Result<Dataset> {
         })?,
         last_revision: row.get(5)?,
         created_at: row.get(6)?,
-    })
-}
-
-fn syncer_from_row(row: &Row<'_>) -> rusqlite::Result<Syncer> {
-    Ok(Syncer {
-        id: row.get(0)?,
-        owner_id: row.get(1)?,
-        name: row.get(2)?,
-        dataset_id: row.get(3)?,
-        last_revision: row.get(4)?,
-        created_at: row.get(5)?,
-        last_synced_at: row.get(6)?,
     })
 }
 

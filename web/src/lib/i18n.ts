@@ -1,7 +1,5 @@
 export type Locale = "zh" | "en"
 
-export const localeStorageKey = "firmament.locale"
-
 const zh = {
   appName: "Firmament",
   signin: "正在验证登录状态…",
@@ -10,12 +8,10 @@ const zh = {
   navSystem: "系统",
   overview: "概览",
   datasets: "数据集",
-  sync: "同步器",
   ingest: "接入与审计",
   linkit: "Linkit 通知",
   systemResources: "系统资源",
   refresh: "刷新",
-  root: "Root",
   create: "创建",
   creating: "创建中…",
   cancel: "取消",
@@ -28,7 +24,6 @@ const zh = {
   close: "关闭",
   back: "返回",
   download: "下载",
-  chooseDataset: "选择数据集",
   updated: "更新于",
   error: "操作失败",
   errorNetwork: "无法连接到服务，请检查网络后重试",
@@ -56,7 +51,7 @@ const zh = {
   quickStart: "快速开始",
   quickStart1: "Root 建数据集时声明表结构、时间列与冷却节奏。",
   quickStart2: "发布者用写入令牌往热库写入，未冷却的行可随时覆盖或删除。",
-  quickStart3: "早于当前周期的行自动冷却为 Parquet，下游按修订号增量镜像。",
+  quickStart3: "早于当前周期的行自动冷却为 Parquet，下游通过清单接口按修订号增量镜像。",
 
   datasetsTitle: "数据集",
   datasetsDescription: "一个数据集对应一张声明表：可写热库保留当前 UTC 周期，更早历史按桶冻结至 Parquet 冷库。",
@@ -145,7 +140,6 @@ const zh = {
   openDataset: "查看",
   copyDatasetId: "复制数据集 ID",
   copySha256: "复制 SHA-256",
-  createSyncerForDataset: "新建同步器",
   coldFilesTitle: "冷库分区",
   coldFilesSearchPlaceholder: "按分区桶或文件路径搜索…",
   noColdFiles: "冷库尚无分区",
@@ -164,9 +158,9 @@ const zh = {
   ingestExampleRewrite: "同一主键再次写入即覆盖；尚未冷却的行支持按主键删除：",
   exampleTabJson: "JSON 写入",
   exampleTabParquet: "Parquet 导入",
-  exampleTabHotRead: "读取热库",
+  exampleTabHotRead: "读取与清单",
   parquetImportHint: "适合历史回填：直接上传包含声明列的 Parquet 文件，按桶归入冷库或热库。",
-  hotReadHint: "读取尚未冷却的当前周期数据；全量历史请通过同步器镜像冷库后在本地读取。",
+  hotReadHint: "读取尚未冷却的当前周期数据，或按修订号拉取冷库分区清单做本地增量镜像。",
 
   coldStorage: "冷库存储（S3 / R2）",
   coldStorageDescription: "配置 Parquet 冷库的目标对象存储；留空端点则默认使用 AWS S3。",
@@ -213,36 +207,6 @@ const zh = {
   statTotalUpserted: "累计写入行",
   statTotalDeleted: "累计删除行",
 
-  syncTitle: "同步器",
-  syncDescription: "将冷库 Parquet 分区按修订号增量镜像到本地目录，落盘前校验 SHA-256。",
-  syncSearchPlaceholder: "搜索同步器名称或数据集…",
-  newSyncer: "新建同步器",
-  syncerName: "同步器名称",
-  syncerNamePlaceholder: "例如 macmini-research",
-  syncerDataset: "目标数据集",
-  noSyncers: "还没有同步器",
-  noSyncersHint: "创建一个同步器并授权本地目录，即可增量镜像冷库 Parquet 文件。",
-  lastSynced: "上次同步",
-  neverSynced: "从未同步",
-  mirroredRevision: "镜像进度",
-  syncStatusUpToDate: "已最新",
-  syncStatusBehind: "落后",
-  syncStatusRevisionsUnit: "个修订",
-  syncStatusIdle: "待首次同步",
-  syncNow: "同步",
-  syncPick: "选择目录并同步",
-  syncChangeDir: "重选目录",
-  removeTitle: "删除同步器？",
-  removeDescription: "仅删除同步记录，已下载到本地目录的 Parquet 文件不会被删除。",
-  progressScanning: "正在比对本地文件…",
-  progressDownloading: "正在下载并校验…",
-  progressCleaning: "正在清理过期分区…",
-  progressCompleted: "同步完成",
-  progressFailed: "同步失败",
-  syncCompleted: "同步完成",
-  syncPermissionDenied: "未获得本地目录的写入授权",
-  syncUnsupported: "当前浏览器不支持 File System Access 目录同步，请使用桌面版 Chrome 或 Edge。",
-  syncIncrementalHint: "同步按修订号递增：只下载本地缺失或重写过的分区。热库数据不在镜像内，请直接调用热库接口。",
 
   linkitTitle: "Linkit 通知",
   linkitDescription: "由 Firmament 自动维护你的专属 Linkit 机器人，并将告警与事件投递到私信。",
@@ -296,12 +260,10 @@ const en: typeof zh = {
   navSystem: "System",
   overview: "Overview",
   datasets: "Datasets",
-  sync: "Syncers",
   ingest: "Ingest & audit",
   linkit: "Linkit notifications",
   systemResources: "System resources",
   refresh: "Refresh",
-  root: "Root",
   create: "Create",
   creating: "Creating…",
   cancel: "Cancel",
@@ -314,7 +276,6 @@ const en: typeof zh = {
   close: "Close",
   back: "Back",
   download: "Download",
-  chooseDataset: "Select a dataset",
   updated: "Updated",
   error: "Request failed",
   errorNetwork: "Cannot reach the service — check your connection and try again",
@@ -342,7 +303,7 @@ const en: typeof zh = {
   quickStart: "Quick start",
   quickStart1: "Root declares the table schema, time axis and UTC cooling cadence.",
   quickStart2: "Publishers write rows with a write token; uncooled rows stay editable in the hot store.",
-  quickStart3: "Rows older than the current period cool into Parquet; downstream mirrors by revision.",
+  quickStart3: "Rows older than the current period cool into Parquet; downstream mirrors via the manifest API.",
 
   datasetsTitle: "Datasets",
   datasetsDescription: "Each dataset is one declared table: a writable hot store for the current UTC period plus bucketed Parquet history.",
@@ -431,7 +392,6 @@ const en: typeof zh = {
   openDataset: "Open",
   copyDatasetId: "Copy dataset ID",
   copySha256: "Copy SHA-256",
-  createSyncerForDataset: "New syncer",
   coldFilesTitle: "Cold partitions",
   coldFilesSearchPlaceholder: "Filter by bucket or file path…",
   noColdFiles: "Cold storage is empty",
@@ -450,9 +410,9 @@ const en: typeof zh = {
   ingestExampleRewrite: "Re-writing the same primary key overwrites the row; uncooled rows can also be deleted:",
   exampleTabJson: "JSON ingest",
   exampleTabParquet: "Parquet import",
-  exampleTabHotRead: "Read hot rows",
+  exampleTabHotRead: "Read & manifest",
   parquetImportHint: "Best for historical backfill: upload a Parquet file with matching columns.",
-  hotReadHint: "Fetches uncooled rows from the hot store; mirror cold partitions locally for full history.",
+  hotReadHint: "Fetch uncooled rows from the hot store, or query the cold manifest by revision for local mirroring.",
 
   coldStorage: "Cold storage (S3 / R2)",
   coldStorageDescription: "Target object storage for Parquet partitions; leave endpoint blank for AWS S3.",
@@ -499,36 +459,6 @@ const en: typeof zh = {
   statTotalUpserted: "Rows upserted",
   statTotalDeleted: "Rows deleted",
 
-  syncTitle: "Syncers",
-  syncDescription: "Mirror cold Parquet partitions incrementally into a local folder with SHA-256 verification.",
-  syncSearchPlaceholder: "Search syncer name or dataset…",
-  newSyncer: "New syncer",
-  syncerName: "Syncer name",
-  syncerNamePlaceholder: "e.g. macmini-research",
-  syncerDataset: "Dataset",
-  noSyncers: "No syncers yet",
-  noSyncersHint: "Create a syncer and authorize a local folder to mirror cold Parquet partitions incrementally.",
-  lastSynced: "Last synced",
-  neverSynced: "Never synced",
-  mirroredRevision: "Sync status",
-  syncStatusUpToDate: "Up to date",
-  syncStatusBehind: "Behind",
-  syncStatusRevisionsUnit: "rev",
-  syncStatusIdle: "Not synced",
-  syncNow: "Sync",
-  syncPick: "Pick folder & sync",
-  syncChangeDir: "Change folder",
-  removeTitle: "Delete syncer?",
-  removeDescription: "Only deletes the syncer record; files already mirrored locally stay untouched.",
-  progressScanning: "Scanning local files…",
-  progressDownloading: "Downloading & verifying…",
-  progressCleaning: "Removing stale files…",
-  progressCompleted: "Sync completed",
-  progressFailed: "Sync failed",
-  syncCompleted: "Sync completed",
-  syncPermissionDenied: "Directory write permission was not granted",
-  syncUnsupported: "Directory sync requires the File System Access API. Use desktop Chrome or Edge.",
-  syncIncrementalHint: "Increments advance by revision: only missing or rewritten partitions download. Query the hot API for current-period rows.",
 
   linkitTitle: "Linkit notifications",
   linkitDescription: "Firmament automatically maintains your Linkit bot and sends alerts to your direct messages.",
@@ -597,18 +527,8 @@ export function columnTypeLabel(type: "integer" | "real" | "text" | "boolean" | 
 export const copy = { zh, en }
 export type Copy = typeof zh
 
-export function storedLocale(): Locale | null {
-  if (typeof window === "undefined") return null
-  const stored = window.localStorage.getItem(localeStorageKey)
-  return stored === "zh" || stored === "en" ? stored : null
-}
-
-export const initialLocale: Locale = storedLocale()
-  ?? (typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en")
-
-export function persistLocale(locale: Locale) {
-  window.localStorage.setItem(localeStorageKey, locale)
-}
+export const initialLocale: Locale =
+  typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en"
 
 export function negotiateLocale(languages?: readonly string[]): Locale | undefined {
   const match = languages?.find((language) => {

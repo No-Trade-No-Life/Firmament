@@ -14,7 +14,6 @@ import {
   DownloadIcon,
   FileArchiveIcon,
   FlameIcon,
-  HardDriveDownloadIcon,
   HistoryIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -24,7 +23,7 @@ import { Link, useParams } from "react-router-dom"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
-import { Button, buttonVariants } from "@/components/ui/button"
+import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -122,15 +121,8 @@ export function DatasetPage({ auth, locale, t, isRoot }: { auth: AuthSdk; locale
           {value.description && <p className="max-w-3xl text-xs text-muted-foreground">{value.description}</p>}
         </div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <Link
-            to={`/sync?create=${encodeURIComponent(value.id)}`}
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            <HardDriveDownloadIcon data-icon="inline-start" />
-            {t.createSyncerForDataset}
-          </Link>
-          {isRoot && (
+        {isRoot && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
             <Button size="sm" disabled={flush.isPending} onClick={() => flush.mutate()}>
               <FlameIcon data-icon="inline-start" />
               {flush.isPending ? t.flushing : t.flush}
@@ -138,8 +130,8 @@ export function DatasetPage({ auth, locale, t, isRoot }: { auth: AuthSdk; locale
                 <span className="ml-0.5 font-mono text-[11px] opacity-80">({value.table.coolable_rows.toLocaleString()})</span>
               )}
             </Button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       <MetricStrip
@@ -581,7 +573,7 @@ function SchemaAndIngestPanel({ dataset, t }: { dataset: DatasetView; t: Copy })
   )
   const hotReadSnippet = useMemo(
     () =>
-      `curl "https://firma.ntnl.io/api/v1/datasets/${dataset.id}/rows?limit=1000" \\\n  -H "Authorization: Bearer $AUTH_MINI_ACCESS_TOKEN"`,
+      `# Hot rows (current UTC period)\ncurl "https://firma.ntnl.io/api/v1/datasets/${dataset.id}/rows?limit=1000" \\\n  -H "Authorization: Bearer $AUTH_MINI_ACCESS_TOKEN"\n\n# Cold manifest (incremental by revision)\ncurl "https://firma.ntnl.io/api/v1/datasets/${dataset.id}/manifest?since=0" \\\n  -H "Authorization: Bearer $AUTH_MINI_ACCESS_TOKEN"`,
     [dataset.id],
   )
 

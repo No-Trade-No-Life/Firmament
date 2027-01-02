@@ -82,15 +82,6 @@ export type CoolingRequest = {
   coolable_rows: number
 }
 
-export type Syncer = {
-  id: string
-  owner_id: string
-  name: string
-  dataset_id: string
-  last_revision: number
-  created_at: number
-  last_synced_at: number | null
-}
 
 export type LinkitStatus = {
   configured: boolean

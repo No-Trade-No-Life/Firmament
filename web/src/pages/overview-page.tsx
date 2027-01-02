@@ -13,7 +13,6 @@ import {
   ArrowRightIcon,
   DatabaseIcon,
   FlameIcon,
-  HardDriveDownloadIcon,
   PlusIcon,
   SearchIcon,
 } from "lucide-react"
@@ -226,18 +225,12 @@ export function OverviewPage({ auth, t, isRoot }: { auth: AuthSdk; t: Copy; isRo
           </Button>
         }
         actions={
-          <>
-            <Link to="/sync" className={buttonVariants({ variant: "outline", size: "sm" })}>
-              <HardDriveDownloadIcon data-icon="inline-start" />
-              {t.sync}
-            </Link>
-            {isRoot && (
-              <Button size="sm" onClick={() => setCreating(true)}>
-                <PlusIcon data-icon="inline-start" />
-                {t.newDataset}
-              </Button>
-            )}
-          </>
+          isRoot ? (
+            <Button size="sm" onClick={() => setCreating(true)}>
+              <PlusIcon data-icon="inline-start" />
+              {t.newDataset}
+            </Button>
+          ) : undefined
         }
       />
 
