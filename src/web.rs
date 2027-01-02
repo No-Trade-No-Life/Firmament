@@ -28,7 +28,7 @@ use crate::cold::{self, ColdStore, object_key};
 use crate::cooling::Cadence;
 use crate::crypto::write_token_secret;
 use crate::db::{
-    ColdSettings, Database, DatabaseError, Flush, IngestEvent, LinkitStatus, Syncer, WriteToken,
+    ColdSettings, Database, DatabaseError, Flush, IngestEvent, LinkitStatus, WriteToken,
     WriteTokenCreated,
 };
 use crate::files::sha256_hex;
@@ -86,9 +86,6 @@ pub fn router(
             "/datasets/{id}/flushes",
             get(list_flushes).post(start_flush),
         )
-        .route("/syncers", get(list_syncers).post(create_syncer))
-        .route("/syncers/{id}", delete(remove_syncer))
-        .route("/syncers/{id}/completed", post(mark_syncer_completed))
         .route(
             "/write-tokens",
             get(list_write_tokens).post(create_write_token),
@@ -199,7 +196,6 @@ async fn setup_root(
 }
 
 struct Actor {
-    user_id: String,
     is_root: bool,
 }
 
@@ -210,7 +206,6 @@ impl Actor {
     ) -> Result<Self, ApiError> {
         let root_user_id = database.root_user_id()?;
         Ok(Self {
-            user_id: principal.subject.clone(),
             is_root: root_user_id.as_deref() == Some(&principal.subject),
         })
     }
@@ -220,13 +215,6 @@ impl Actor {
             return Ok(());
         }
         Err(ApiError::forbidden("root user is required"))
-    }
-
-    fn assert_owner(&self, owner_id: &str) -> Result<(), ApiError> {
-        if self.is_root || self.user_id == owner_id {
-            return Ok(());
-        }
-        Err(ApiError::forbidden("resource belongs to another user"))
     }
 }
 
@@ -651,95 +639,6 @@ async fn import_parquet(
 }
 
 #[derive(Debug, Deserialize)]
-struct SyncerInput {
-    name: String,
-    dataset_id: String,
-}
-
-async fn list_syncers(
-    State(state): State<AppState>,
-    Extension(principal): Extension<AuthMiniPrincipal>,
-) -> Result<Json<Vec<Syncer>>, ApiError> {
-    let database = state.database;
-    let syncers = run_blocking(move || {
-        let actor = Actor::from_principal(&database, &principal)?;
-        let owner_filter = if actor.is_root {
-            None
-        } else {
-            Some(actor.user_id.as_str())
-        };
-        Ok(database.list_syncers(owner_filter)?)
-    })
-    .await?;
-    Ok(Json(syncers))
-}
-
-async fn create_syncer(
-    State(state): State<AppState>,
-    Extension(principal): Extension<AuthMiniPrincipal>,
-    ApiJson(input): ApiJson<SyncerInput>,
-) -> Result<(StatusCode, Json<Syncer>), ApiError> {
-    let database = state.database;
-    let syncer = run_blocking(move || {
-        let name = input.name.trim();
-        if name.is_empty() {
-            return Err(ApiError::bad_request("syncer name is required"));
-        }
-        let dataset = database
-            .dataset(&input.dataset_id)?
-            .ok_or_else(ApiError::not_found)?;
-        Ok(database.create_syncer(&principal.subject, name, &dataset.id)?)
-    })
-    .await?;
-    Ok((StatusCode::CREATED, Json(syncer)))
-}
-
-async fn remove_syncer(
-    State(state): State<AppState>,
-    Extension(principal): Extension<AuthMiniPrincipal>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let database = state.database;
-    run_blocking(move || {
-        let actor = Actor::from_principal(&database, &principal)?;
-        let syncer = database.get_syncer(&id)?.ok_or_else(ApiError::not_found)?;
-        actor.assert_owner(&syncer.owner_id)?;
-        database.delete_syncer(&id)?;
-        Ok(())
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Debug, Deserialize)]
-struct SyncerCompleted {
-    /// The cold revision this mirror now holds. `batch` is the name the field had
-    /// before the frontend was renamed to `revision`, and a page cached from an
-    /// older bundle still posts it, so both spellings are accepted.
-    #[serde(alias = "batch")]
-    revision: i64,
-}
-
-async fn mark_syncer_completed(
-    State(state): State<AppState>,
-    Extension(principal): Extension<AuthMiniPrincipal>,
-    Path(id): Path<String>,
-    ApiJson(input): ApiJson<SyncerCompleted>,
-) -> Result<Json<Syncer>, ApiError> {
-    let database = state.database;
-    let updated = run_blocking(move || {
-        let actor = Actor::from_principal(&database, &principal)?;
-        let syncer = database.get_syncer(&id)?.ok_or_else(ApiError::not_found)?;
-        actor.assert_owner(&syncer.owner_id)?;
-        database
-            .mark_syncer_synced(&id, Utc::now().timestamp(), input.revision.max(0))?
-            .ok_or_else(ApiError::not_found)
-    })
-    .await?;
-    Ok(Json(updated))
-}
-
-#[derive(Debug, Deserialize)]
 struct WriteTokenInput {
     name: String,
 }
@@ -1152,7 +1051,7 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    use super::{ApiJson, SyncerCompleted, dataset_view};
+    use super::{ApiJson, dataset_view};
     use crate::cooling::Cadence;
     use crate::db::Database;
     use crate::schema::{ColumnSpec, ColumnType, Granularity, TableSpec};
@@ -1181,16 +1080,6 @@ mod tests {
             )
             .await
             .expect("response")
-    }
-
-    #[test]
-    fn the_completed_body_reads_revision_and_still_accepts_the_legacy_batch_name() {
-        let current: SyncerCompleted =
-            serde_json::from_str(r#"{"revision": 5}"#).expect("revision");
-        assert_eq!(current.revision, 5);
-        let legacy: SyncerCompleted =
-            serde_json::from_str(r#"{"batch": 5}"#).expect("legacy batch");
-        assert_eq!(legacy.revision, 5);
     }
 
     #[tokio::test]
