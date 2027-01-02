@@ -4,7 +4,16 @@ import { errorMessage } from "./api"
 import type { Copy } from "./i18n"
 
 export function formatTime(timestamp?: number | null, locale?: string) {
-  return timestamp ? `${new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "medium", timeZone: "UTC" }).format(new Date(timestamp * 1000))} UTC` : "—"
+  return timestamp
+    ? `${new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "medium", timeZone: "UTC" }).format(new Date(timestamp * 1000))} UTC`
+    : "—"
+}
+
+export function formatIsoShort(instant?: string | null) {
+  if (!instant) return "—"
+  const date = new Date(instant)
+  if (Number.isNaN(date.getTime())) return instant
+  return date.toISOString().slice(0, 16).replace("T", " ")
 }
 
 export function formatTimeAgo(timestamp?: number | null, locale?: string) {
@@ -22,6 +31,18 @@ export function formatTimeAgo(timestamp?: number | null, locale?: string) {
   return new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(Math.round(relativeSeconds / seconds), unit)
 }
 
+export function formatDuration(startedAt: number, finishedAt?: number | null) {
+  if (!finishedAt) return "—"
+  const seconds = Math.max(0, finishedAt - startedAt)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const remainder = seconds % 60
+  if (minutes < 60) return remainder > 0 ? `${minutes}m ${remainder}s` : `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const remMinutes = minutes % 60
+  return remMinutes > 0 ? `${hours}h ${remMinutes}m` : `${hours}h`
+}
+
 export function formatBytes(bytes: number) {
   const units = ["B", "KB", "MB", "GB", "TB"]
   let value = bytes
@@ -37,15 +58,18 @@ export function showError(error: unknown, t: Copy) {
   toast.error(errorMessage(error, t))
 }
 
-// Ranges are shown inline, so they use the short date+time form instead of the
-// medium one; a full timestamp would be truncated in half a card.
-export function formatRange(from?: string | null, to?: string | null, locale?: string) {
-  const short = (instant?: string | null) => {
-    if (!instant) return "—"
-    const date = new Date(instant)
-    return Number.isNaN(date.getTime())
-      ? instant
-      : new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short", timeZone: "UTC" }).format(date)
+export function formatRange(from?: string | null, to?: string | null) {
+  if (!from && !to) return "—"
+  return `${formatIsoShort(from)} → ${formatIsoShort(to)} UTC`
+}
+
+export async function copyToClipboard(text: string, t: Copy) {
+  try {
+    await navigator.clipboard.writeText(text)
+    toast.success(t.copied)
+    return true
+  } catch (error) {
+    showError(error, t)
+    return false
   }
-  return `${short(from)} → ${short(to)} UTC`
 }

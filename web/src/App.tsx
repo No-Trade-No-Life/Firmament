@@ -1,12 +1,24 @@
 import { useEffect, useState } from "react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useAuthMini } from "auth-mini-react-components"
 import { LinkitProvider, useLinkit } from "linkit-react-components"
 import { Navigate, Route, Routes, useLocation } from "react-router-dom"
-import { BotIcon, DatabaseIcon, HardDriveDownloadIcon, HardDriveIcon, KeyRoundIcon, LanguagesIcon, LayoutDashboardIcon, RefreshCwIcon } from "lucide-react"
+import {
+  BotIcon,
+  CheckIcon,
+  DatabaseIcon,
+  HardDriveDownloadIcon,
+  HardDriveIcon,
+  KeyRoundIcon,
+  LanguagesIcon,
+  LayoutDashboardIcon,
+  RefreshCwIcon,
+} from "lucide-react"
 import { AppLayout, type AppNavGroup } from "@zccz14/ux"
+import { cn } from "cn"
 
 import { FirmamentMark } from "./components/firmament-mark"
+import { ErrorBanner } from "./components/page-ui"
 import { Badge } from "@/components/ui/badge"
 import { Button, buttonVariants } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
@@ -32,12 +44,25 @@ export default function App() {
     document.documentElement.lang = locale === "zh" ? "zh-CN" : "en"
   }, [locale])
   const t = copy[locale]
-  if (!isReady || !isAuthenticated || !sdk) return <div className="grid min-h-svh place-items-center text-sm text-muted-foreground">{t.signin}</div>
-  return <LinkitProvider linkitBaseUrl="https://linkit.ntnl.io" lang={locale}><LinkitLanguageSync setLocale={setLocale} /><LinkitAutoEnsure auth={sdk} /><FirmamentShell auth={sdk} locale={locale} setLocale={setLocale} t={t} /></LinkitProvider>
+  if (!isReady || !isAuthenticated || !sdk) {
+    return (
+      <div className="grid min-h-svh place-items-center bg-background p-6">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <FirmamentMark className="size-8 text-foreground" />
+          <p className="text-sm text-muted-foreground">{t.signin}</p>
+        </div>
+      </div>
+    )
+  }
+  return (
+    <LinkitProvider linkitBaseUrl="https://linkit.ntnl.io" lang={locale}>
+      <LinkitLanguageSync setLocale={setLocale} />
+      <LinkitAutoEnsure auth={sdk} />
+      <FirmamentShell auth={sdk} locale={locale} setLocale={setLocale} t={t} />
+    </LinkitProvider>
+  )
 }
 
-// Until the user picks a language by hand, follow the Linkit profile; a stored
-// choice always wins, so the header switcher is the last word.
 function LinkitLanguageSync({ setLocale }: { setLocale: (locale: Locale) => void }) {
   const { languages } = useLinkit()
   useEffect(() => {
@@ -53,20 +78,25 @@ function LanguageButton({ locale, setLocale }: { locale: Locale; setLocale: (loc
     persistLocale(next)
     setLocale(next)
   }
-  return <DropdownMenu>
-    <DropdownMenuTrigger className={buttonVariants({ variant: "ghost", size: "icon-sm" })} aria-label="Language">
-      <LanguagesIcon />
-    </DropdownMenuTrigger>
-    <DropdownMenuContent align="end">
-      <DropdownMenuItem onClick={() => choose("zh")} aria-current={locale === "zh"}>中文</DropdownMenuItem>
-      <DropdownMenuItem onClick={() => choose("en")} aria-current={locale === "en"}>English</DropdownMenuItem>
-    </DropdownMenuContent>
-  </DropdownMenu>
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger className={buttonVariants({ variant: "ghost", size: "icon-sm" })} aria-label="Language">
+        <LanguagesIcon />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-28">
+        <DropdownMenuItem onClick={() => choose("zh")} aria-current={locale === "zh"}>
+          <span className="flex-1">中文</span>
+          {locale === "zh" && <CheckIcon className="size-3.5" />}
+        </DropdownMenuItem>
+        <DropdownMenuItem onClick={() => choose("en")} aria-current={locale === "en"}>
+          <span className="flex-1">English</span>
+          {locale === "en" && <CheckIcon className="size-3.5" />}
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
 }
 
-// Firmament keeps one Linkit Bot per user; this silent call provisions or
-// repairs the connection on every workspace load, so notifications never need
-// a setup step.
 function LinkitAutoEnsure({ auth }: { auth: AuthSdk }) {
   const client = useQueryClient()
   const ensure = useQuery({
@@ -85,11 +115,30 @@ function LinkitAutoEnsure({ auth }: { auth: AuthSdk }) {
 function FirmamentShell({ auth, locale, setLocale, t }: { auth: AuthSdk; locale: Locale; setLocale: (locale: Locale) => void; t: Copy }) {
   const { resolvedTheme } = useLinkit()
   const queryClient = useQueryClient()
+  const fetching = useIsFetching()
   const location = useLocation()
   const me = useQuery({ queryKey: ["me"], queryFn: () => request<Me>("/api/v1/me", auth) })
   const refresh = () => void queryClient.invalidateQueries()
-  if (me.isPending || !me.data) return <div className="grid min-h-svh place-items-center"><Skeleton className="h-8 w-48" /></div>
-  if (me.error) return <div className="grid min-h-svh place-items-center text-sm text-muted-foreground">{me.error.message}</div>
+
+  if (me.isPending) {
+    return (
+      <div className="grid min-h-svh place-items-center bg-background p-6">
+        <div className="flex w-56 flex-col items-center gap-3">
+          <FirmamentMark className="size-7 text-foreground" />
+          <Skeleton className="h-3 w-36" />
+        </div>
+      </div>
+    )
+  }
+  if (me.error || !me.data) {
+    return (
+      <div className="grid min-h-svh place-items-center bg-background p-6">
+        <div className="w-full max-w-md">
+          <ErrorBanner error={me.error} t={t} onRetry={() => void me.refetch()} />
+        </div>
+      </div>
+    )
+  }
   if (me.data.setup_required && location.pathname !== "/setup") return <Navigate to="/setup" replace />
   if (!me.data.setup_required && location.pathname === "/setup") return <Navigate to="/" replace />
 
@@ -104,7 +153,9 @@ function FirmamentShell({ auth, locale, setLocale, t }: { auth: AuthSdk; locale:
         ...(me.data.is_root ? [{ to: "/ingest", label: t.ingest, icon: <KeyRoundIcon /> }] : []),
       ],
     },
-    ...(me.data.is_root ? [{ label: t.navSystem, items: [{ to: "/system", label: t.systemResources, icon: <HardDriveIcon /> }] }] : []),
+    ...(me.data.is_root
+      ? [{ label: t.navSystem, items: [{ to: "/system", label: t.systemResources, icon: <HardDriveIcon /> }] }]
+      : []),
   ]
 
   return (
@@ -115,10 +166,18 @@ function FirmamentShell({ auth, locale, setLocale, t }: { auth: AuthSdk; locale:
         title={t.appName}
         nav={nav}
         pageTitle={pageTitle(location.pathname, t)}
-        headerSlot={<div className="flex items-center gap-1">{me.data.is_root && <Badge variant="outline">{t.root}</Badge>}<LanguageButton locale={locale} setLocale={setLocale} /><Button variant="ghost" size="icon-sm" onClick={refresh} aria-label={t.refresh}><RefreshCwIcon /></Button></div>}
+        headerSlot={
+          <div className="flex items-center gap-1">
+            {me.data.is_root && <Badge variant="outline" className="font-mono text-[11px]">{t.root}</Badge>}
+            <LanguageButton locale={locale} setLocale={setLocale} />
+            <Button variant="ghost" size="icon-sm" onClick={refresh} aria-label={t.refresh} title={t.refresh}>
+              <RefreshCwIcon className={cn(fetching > 0 && "animate-spin")} />
+            </Button>
+          </div>
+        }
       >
         <Routes>
-          <Route path="/" element={<OverviewPage auth={auth} t={t} />} />
+          <Route path="/" element={<OverviewPage auth={auth} t={t} isRoot={me.data.is_root} />} />
           <Route path="/datasets" element={<DatasetsPage auth={auth} t={t} isRoot={me.data.is_root} />} />
           <Route path="/datasets/:id" element={<DatasetPage auth={auth} locale={locale} t={t} isRoot={me.data.is_root} />} />
           <Route path="/sync" element={<SyncPage auth={auth} locale={locale} t={t} />} />
@@ -139,5 +198,6 @@ function pageTitle(pathname: string, t: Copy) {
   if (pathname === "/linkit") return t.linkit
   if (pathname === "/ingest") return t.ingest
   if (pathname === "/system") return t.systemResources
+  if (pathname === "/setup") return t.setupTitle
   return t.overview
 }
